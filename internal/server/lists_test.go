@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jw6ventures/baseline/internal/list"
 	"github.com/jw6ventures/baseline/internal/rbac"
@@ -371,13 +372,55 @@ func TestListInlineEditAndBulk(t *testing.T) {
 	}
 
 	// Bulk: the discovered CI is skipped, the manual one changes.
-	resp, _ = h.do(admin, "POST", "/lists/ci/bulk", url.Values{"action": {"status"}, "value": {"retired"},
+	resp, _ = h.do(admin, "POST", "/lists/ci/bulk", url.Values{"action": {"set:status"}, "value": {"retired"},
 		"id": {id, plex.HostID}, "back": {"sort=name"}})
 	if loc := resp.Header.Get("Location"); !strings.Contains(loc, "1+CI") || !strings.Contains(loc, "Skipped+1") {
 		t.Fatalf("bulk: %s", loc)
 	}
 	if c, _ := h.st.GetCI(ctx, id); c.Status != "retired" {
 		t.Fatalf("status: %s", c.Status)
+	}
+
+	// Tags are added or removed, keeping each CI's others.
+	id2, _ := h.st.CreateCI(ctx, store.System, store.CIInput{Type: "nas", Name: "qnap", Status: "active", Tags: []string{"b", "x"}})
+	h.do(admin, "POST", "/lists/ci/bulk", url.Values{"action": {"add_tags"}, "value": {"new, b"}, "id": {id, id2}})
+	h.do(admin, "POST", "/lists/ci/bulk", url.Values{"action": {"remove_tags"}, "value": {"b"}, "id": {id, id2}})
+	c1, _ := h.st.GetCI(ctx, id)
+	c2, _ := h.st.GetCI(ctx, id2)
+	if strings.Join(c1.Tags, ",") != "c,new" || strings.Join(c2.Tags, ",") != "x,new" {
+		t.Fatalf("tags: %v %v", c1.Tags, c2.Tags)
+	}
+
+	// Every match of the list's query, not only ticked rows: the owner of
+	// both NAS CIs changes, the discovered host CI doesn't match.
+	resp, _ = h.do(admin, "POST", "/lists/ci/bulk", url.Values{"action": {"set:owner"}, "value": {"Kim"}, "all": {"1"},
+		"back": {"cf=type&co=eq&cv=nas&sort=name"}})
+	if loc := resp.Header.Get("Location"); !strings.Contains(loc, "2+CIs") || strings.Contains(loc, "Skipped") {
+		t.Fatalf("bulk all: %s", loc)
+	}
+	for _, cid := range []string{id, id2} {
+		if c, _ := h.st.GetCI(ctx, cid); c.Owner != "Kim" {
+			t.Fatalf("owner of %s: %q", cid, c.Owner)
+		}
+	}
+	if c, _ := h.st.GetCI(ctx, plex.HostID); c.Owner == "Kim" {
+		t.Fatal("bulk all reached a CI outside the query")
+	}
+	for _, query := range []string{"cf=type&co=eq&cv=%ZZ", "cf=unknown_field&co=eq&cv=nas"} {
+		resp, _ = h.do(admin, "POST", "/lists/ci/bulk", url.Values{"action": {"set:owner"}, "value": {"Wrong"}, "all": {"1"},
+			"back": {query}})
+		if loc := resp.Header.Get("Location"); !strings.Contains(loc, "error=") {
+			t.Fatalf("invalid bulk query %q: %s", query, loc)
+		}
+		for _, cid := range []string{id, id2} {
+			if c, _ := h.st.GetCI(ctx, cid); c.Owner != "Kim" {
+				t.Fatalf("invalid bulk query changed %s to %q", cid, c.Owner)
+			}
+		}
+	}
+	// Viewers aren't offered CI field edits.
+	if resp, _ := h.do(viewer, "POST", "/lists/ci/bulk", url.Values{"action": {"set:owner"}, "value": {"x"}, "id": {id}}); !strings.Contains(resp.Header.Get("Location"), "error=") {
+		t.Fatalf("viewer ci bulk: %s", resp.Header.Get("Location"))
 	}
 	resp, _ = h.do(admin, "POST", "/lists/host/bulk", url.Values{"action": {"add_group"}, "value": {media.ID}, "id": {plex.HostID}})
 	if loc := resp.Header.Get("Location"); !strings.Contains(loc, "notice=") {
@@ -489,8 +532,55 @@ func TestWorkList(t *testing.T) {
 			t.Fatalf("closed: %+v", it)
 		}
 	}
-	h.do(viewer, "POST", "/lists/work/bulk", url.Values{"action": {"priority"}, "value": {"high"}, "id": {nas}})
+	h.do(viewer, "POST", "/lists/work/bulk", url.Values{"action": {"set:priority"}, "value": {"high"}, "id": {nas}})
 	if it, _ := h.st.GetWorkItem(ctx, nas); it.Priority != "high" {
 		t.Fatalf("priority: %s", it.Priority)
+	}
+
+	// A bad value fails the whole batch before any item changes.
+	resp, _ = h.do(viewer, "POST", "/lists/work/bulk", url.Values{"action": {"set:title"}, "value": {"  "}, "id": {nas, psu}})
+	if loc := resp.Header.Get("Location"); !strings.Contains(loc, "error=") {
+		t.Fatalf("blank title: %s", loc)
+	}
+	resp, _ = h.do(viewer, "POST", "/lists/work/bulk", url.Values{"action": {"set:due_at"}, "value": {"next week"}, "id": {nas, psu}})
+	if loc := resp.Header.Get("Location"); !strings.Contains(loc, "error=") {
+		t.Fatalf("bad due: %s", loc)
+	}
+	if it, _ := h.st.GetWorkItem(ctx, nas); it.Title != "NAS unreachable" || !it.DueAt.IsZero() {
+		t.Fatalf("changed by a failed batch: %+v", it)
+	}
+
+	// Assignee and due date, on every item the list matches, then cleared.
+	resp, _ = h.do(viewer, "POST", "/lists/work/bulk", url.Values{"action": {"set:assignee"}, "value": {vicID}, "all": {"1"},
+		"back": {"cf=title&co=not_empty&cv=&sort=title"}})
+	if loc := resp.Header.Get("Location"); !strings.Contains(loc, "3+work") {
+		t.Fatalf("bulk assignee: %s", loc)
+	}
+	h.do(viewer, "POST", "/lists/work/bulk", url.Values{"action": {"set:due_at"}, "value": {"2027-01-15"}, "id": {psu}})
+	if it, _ := h.st.GetWorkItem(ctx, psu); it.AssigneeID != vicID || it.DueAt.UTC().Format(time.DateOnly) != "2027-01-15" {
+		t.Fatalf("assignee/due: %+v", it)
+	}
+	if resp, _ := h.do(viewer, "POST", "/lists/work/bulk", url.Values{"action": {"set:assignee"}, "value": {"no-such-user"}, "id": {psu}}); !strings.Contains(resp.Header.Get("Location"), "error=") {
+		t.Fatalf("unknown assignee: %s", resp.Header.Get("Location"))
+	}
+	h.do(viewer, "POST", "/lists/work/bulk", url.Values{"action": {"set:assignee"}, "value": {""}, "id": {psu}})
+	h.do(viewer, "POST", "/lists/work/bulk", url.Values{"action": {"set:due_at"}, "value": {""}, "id": {psu}})
+	if it, _ := h.st.GetWorkItem(ctx, psu); it.AssigneeID != "" || !it.DueAt.IsZero() {
+		t.Fatalf("cleared: %+v", it)
+	}
+	// Two distinct users with the same label must each preselect their own ID.
+	var duplicateIDs []string
+	for _, sub := range []string{"duplicate-a", "duplicate-b"} {
+		u, err := h.st.UpsertUser(ctx, sub, sub+"@example.test", "Same Name")
+		if err != nil {
+			t.Fatal(err)
+		}
+		duplicateIDs = append(duplicateIDs, u.ID)
+	}
+	for _, id := range duplicateIDs {
+		h.do(viewer, "POST", "/lists/work/bulk", url.Values{"action": {"set:assignee"}, "value": {id}, "id": {psu}})
+		if _, body := h.do(viewer, "GET", "/lists/work/rows/"+psu+"/assignee/edit", nil); !strings.Contains(body, `value="`+id+`" selected`) {
+			t.Fatalf("assignee editor for %s:\n%s", id, body)
+		}
 	}
 }

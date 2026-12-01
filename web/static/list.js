@@ -138,14 +138,53 @@
       table.querySelectorAll('tbody input[type=checkbox][name=id], tbody input[type=checkbox][data-row]').forEach(function (box) {
         box.checked = t.checked;
       });
+      var root = t.closest("#list");
+      var bulk = root && root.querySelector("form.bulk");
+      if (bulk) offerAll(bulk, t.checked);
+    } else if (t.matches("tbody input[type=checkbox][name=id]") && t.form) {
+      offerAll(t.form, false); // a row unticked: no longer every match
     }
     if (t.matches("[data-bulk-action]")) fitBulk(t.form);
   });
 
-  // Bulk form: offer only the values of the chosen action.
+  // Bulk form, once a page's rows are all ticked: offer every row the list
+  // matches, across pages. The server reruns the list's query then.
+  function offerAll(form, show) {
+    var note = form.querySelector("[data-bulk-all-note]");
+    var all = form.querySelector("[data-bulk-all]");
+    all.value = "";
+    if (!note) return;
+    note.hidden = !show;
+    note.textContent = "";
+    if (!show) return;
+    var total = note.dataset.total;
+    var a = document.createElement("a");
+    a.href = "#";
+    a.textContent = "Select all " + total + " matching";
+    a.addEventListener("click", function (e) {
+      e.preventDefault();
+      all.value = "1";
+      note.textContent = "All " + total + " matching selected. ";
+      var clear = document.createElement("a");
+      clear.href = "#";
+      clear.textContent = "Clear";
+      clear.addEventListener("click", function (e) {
+        e.preventDefault();
+        offerAll(form, true);
+      });
+      note.appendChild(clear);
+    });
+    note.appendChild(a);
+  }
+
+  // Bulk form: offer only the values of the chosen action, or a box to
+  // type one (text, tags, date).
   function fitBulk(form) {
-    var action = form.querySelector("[data-bulk-action]").value;
+    var picked = form.querySelector("[data-bulk-action]").selectedOptions[0];
+    var action = picked ? picked.value : "";
+    var input = picked ? picked.dataset.input || "" : "";
     var value = form.querySelector("select[name=value]");
+    var text = form.querySelector("[data-bulk-text]");
     var first = null;
     value.querySelectorAll("optgroup").forEach(function (g) {
       var on = g.dataset.action === action;
@@ -156,6 +195,11 @@
     if (value.selectedOptions[0] && value.selectedOptions[0].parentElement.disabled && first) first.selected = true;
     // An action without values (acknowledge) needs no second select.
     value.hidden = value.disabled = !first;
+    text.hidden = text.disabled = !input;
+    if (input) {
+      text.type = input === "date" ? "date" : "text";
+      text.placeholder = input === "tags" ? "tags, comma separated" : "";
+    }
   }
 
   // Quick search: the list follows the box as you type, after a short

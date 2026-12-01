@@ -80,12 +80,15 @@
 
 {{if .Actions}}
 <form id="bulk-{{.Table.Key}}" class="bulk inline-form" method="post" action="{{$b}}/lists/{{.Table.Key}}/bulk">
-  <input type="hidden" name="back" value="{{.Encoded}}">
+  <input type="hidden" name="back" value="{{.BulkQuery}}">
   <input type="hidden" name="path" value="{{.Path}}">
+  <input type="hidden" name="all" value="" data-bulk-all>
   <span class="muted small">With selected:</span>
-  <select name="action" aria-label="Action" data-bulk-action>{{range .Actions}}<option value="{{.Key}}">{{.Label}}</option>{{end}}</select>
+  <select name="action" aria-label="Action" data-bulk-action>{{range .Actions}}<option value="{{.Key}}"{{with .Input}} data-input="{{.}}"{{end}}>{{.Label}}</option>{{end}}</select>
   <select name="value" aria-label="Value">{{range .Actions}}{{$a := .}}<optgroup label="{{.Label}}" data-action="{{.Key}}">{{range .Options}}<option value="{{.Value}}">{{.Label}}</option>{{end}}</optgroup>{{end}}</select>
+  <input name="value" aria-label="Value" data-bulk-text hidden disabled>
   <button class="small secondary">Apply</button>
+  {{if and (not .Problems) (gt .Total (len .Rows))}}<span class="small" data-bulk-all-note data-total="{{.Total}}" hidden></span>{{end}}
 </form>
 {{end}}
 
@@ -165,6 +168,7 @@
 {{/* An inline edit form in place of a cell: cellEditView. */}}
 {{define "list-cell-edit"}}<form class="cell-form" hx-post="{{.Base}}/lists/{{.Table}}/rows/{{.ID}}/{{.Cell.Field.Key}}" hx-target="#{{.Tag}}" hx-select="unset" hx-swap="innerHTML" hx-push-url="false">
   {{if eq .Editor.Input "select"}}<select name="value" aria-label="{{.Cell.Field.Label}}">{{range .Options}}<option value="{{.Value}}"{{if eq .Value $.Value}} selected{{end}}>{{.Label}}</option>{{end}}</select>
+  {{else if eq .Editor.Input "date"}}<input type="date" name="value" value="{{.Value}}" aria-label="{{.Cell.Field.Label}}" autofocus>
   {{else}}<input name="value" value="{{.Value}}" aria-label="{{.Cell.Field.Label}}"{{if eq .Editor.Input "tags"}} placeholder="tags, comma separated"{{end}} autofocus>{{end}}
   <button class="small">Save</button>
   <button type="button" class="link" hx-get="{{.Base}}/lists/{{.Table}}/rows/{{.ID}}/{{.Cell.Field.Key}}" hx-target="#{{.Tag}}" hx-select="unset" hx-swap="innerHTML" hx-push-url="false">Cancel</button>

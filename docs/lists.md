@@ -110,18 +110,23 @@ not lists, and stay as they were.
 - **Saved lists:** personal, or shared with everyone by an operator. Only
   whoever shared a list, or an admin, deletes it. Both are audited.
 - **Inline edit:** owner, status and tags of agentless CIs, for global
-  operators, through `UpdateCI` so history and audit are kept. Title and
-  priority of work items, for anyone who can file them, through
-  `UpdateWorkItem`.
-- **Bulk actions:** checkboxes and an action bar. Work items: set the status
-  (done takes a resolution) or the priority. CIs: set the status of
-  agentless CIs (global operators). Hosts: add to or remove from a host group
-  (admins). Alerts: acknowledge firing ones, or silence open ones for a
-  span, where the viewer operates (as the buttons the old list had).
-  Containers: restart; Compose stacks: pull images or update. These open
-  the new-change form with the rows picked, so nothing runs until the
-  change is submitted. Selected ids are re-checked against the viewer's scope and the
-  row's editability before anything runs; at most 1000 per request.
+  operators, through `UpdateCI` so history and audit are kept. Title,
+  priority, assignee and due date of work items, for anyone who can file
+  them, through `UpdateWorkItem`.
+- **Bulk actions:** checkboxes and an action bar. Every inline-editable
+  field can also be set on the selected rows ("Set owner", "Set due", …);
+  CI tags are added or removed rather than replaced. A value that isn't
+  allowed fails the whole batch before any row changes. Work items: also
+  run a transition (done takes a resolution). Hosts: add to or remove from
+  a host group (admins). Alerts: acknowledge firing ones, or silence open
+  ones for a span, where the viewer operates (as the buttons the old list
+  had). Containers: restart; Compose stacks: pull images or update. These
+  open the new-change form with the rows picked, so nothing runs until the
+  change is submitted. Ticking every row on a page offers "Select all N
+  matching": the action then runs on every row the list's query matches,
+  across pages. Selected ids, or the query's rows, are re-checked against
+  the viewer's scope and the row's editability before anything runs; at
+  most 1000 per request (a larger match is refused, not truncated).
 - **Host related lists:** a host's Containers, Stacks, VMs and Jobs tabs are
   the same tables limited to the host, at `/hosts/{id}/containers` and so
   on (old `?tab=` links redirect), without the Host column. Saved lists are

@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +93,19 @@ func TestHostRelatedLists(t *testing.T) {
 	if resp.StatusCode != http.StatusSeeOther || loc.Path != "/changes/new" || loc.Query().Get("action") != "container.restart" ||
 		len(loc.Query()["container"]) != len(rows) {
 		t.Fatalf("bulk restart: %d %s", resp.StatusCode, loc)
+	}
+	// All matching from a host tab must not pick other hosts' containers.
+	form.Del("id")
+	form.Set("all", "1")
+	resp, _ = h.do(admin, "POST", "/lists/container/bulk", form)
+	loc, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil || loc.Path != "/changes/new" || len(loc.Query()["container"]) != 3 {
+		t.Fatalf("host bulk all: %s (%v)", loc, err)
+	}
+	for _, row := range rows {
+		if slices.Contains(loc.Query()["container"], row.CIID) != (row.HostID == a.HostID) {
+			t.Fatalf("host bulk all picked other host: %s", loc)
+		}
 	}
 	// An error returns to the host's list.
 	resp, _ = h.do(admin, "POST", "/lists/container/bulk", url.Values{"action": {"restart"}, "path": {base + "/containers"}})

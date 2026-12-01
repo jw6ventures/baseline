@@ -245,7 +245,8 @@ type listView struct {
 
 	CanShare  bool
 	Actions   []bulkAction
-	Selection bool // rows have checkboxes
+	BulkQuery string // preserves rejected conditions for bulk validation
+	Selection bool   // rows have checkboxes
 	// SelectURL, when set, saves ticks as they change, and SelectForm gets
 	// the query (see listSelect); rows start ticked unless Excluded.
 	// AllTicked: no row on the page is excluded.
@@ -403,6 +404,10 @@ func (s *Server) buildTableList(w http.ResponseWriter, r *http.Request, t *list.
 		v.SelectURL, v.SelectForm, v.Excluded, v.Selection, v.AllTicked = sel.URL, sel.Form, sel.Excluded, true, true
 	} else {
 		v.Actions = s.bulkActions(ctx, t, p.Grants)
+		v.BulkQuery = v.Encoded
+		if len(problems) > 0 {
+			v.BulkQuery = values.Encode()
+		}
 		v.Selection = len(v.Actions) > 0
 	}
 
@@ -716,32 +721,111 @@ func (s *Server) allowedRows(r *http.Request, t *list.Table, ids []string, cols 
 
 // Inline edit -------------------------------------------------------------------
 
-// cellEditor edits one field of a row in place.
+// cellEditor edits one field of a row in place, and, through
+// editorActions, on many rows at once.
 type cellEditor struct {
-	Input   string // text | select | tags
-	Options func() []list.Option
-	Allow   access // who may edit (agentless CIs need a global operator)
+	Input   string // text | select | tags | date
+	Options func(s *Server, ctx context.Context) ([]list.Option, error)
+	Check   func(value string) error // rejects a bad value before any row changes
+	Allow   access                   // who may edit (agentless CIs need a global operator)
 	Save    func(s *Server, r *http.Request, id, value string) error
 }
 
 func (e cellEditor) allow(g rbac.Grants) bool { return e.Allow(g) }
+
+// fixedOpts is an editor's Options that are always values.
+func fixedOpts(values ...string) func(*Server, context.Context) ([]list.Option, error) {
+	o := opts(values...)
+	return func(*Server, context.Context) ([]list.Option, error) { return o, nil }
+}
+
+// userOpts are everyone who has signed in, and nobody, for an assignee.
+func userOpts(s *Server, ctx context.Context) ([]list.Option, error) {
+	users, err := s.store.ListUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	o := []list.Option{{Value: "", Label: "Nobody"}}
+	for _, u := range users {
+		o = append(o, list.Option{Value: u.ID, Label: u.DisplayName()})
+	}
+	return o, nil
+}
+
+func notBlank(value string) error {
+	if strings.TrimSpace(value) == "" {
+		return errBadValue
+	}
+	return nil
+}
+
+// dateOrBlank accepts YYYY-MM-DD, or nothing to clear the date.
+func dateOrBlank(value string) error {
+	if v := strings.TrimSpace(value); v != "" {
+		if _, err := time.Parse(time.DateOnly, v); err != nil {
+			return errBadValue
+		}
+	}
+	return nil
+}
+
+// checkValue is whether value may be saved through ed: one of its options,
+// if it has any, and passing its Check.
+func (s *Server) checkValue(ctx context.Context, ed cellEditor, value string) error {
+	if ed.Options != nil {
+		o, err := ed.Options(s, ctx)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(o, func(o list.Option) bool { return o.Value == value }) {
+			return errBadValue
+		}
+	}
+	if ed.Check != nil {
+		return ed.Check(value)
+	}
+	return nil
+}
 
 // listEditors are the fields each table edits in place. Only rows the
 // table's EditExpr allows offer them.
 var listEditors = map[string]map[string]cellEditor{
 	"ci": {
 		"owner":  {Input: "text", Allow: globalOperator, Save: saveCIField("owner")},
-		"status": {Input: "select", Allow: globalOperator, Save: saveCIField("status"), Options: func() []list.Option { return opts(ciStatuses...) }},
+		"status": {Input: "select", Allow: globalOperator, Save: saveCIField("status"), Options: fixedOpts(ciStatuses...)},
 		"tags":   {Input: "tags", Allow: globalOperator, Save: saveCIField("tags")},
 	},
 	// Anyone who can open a work item edits it, as on its page.
 	"work": {
-		"title":    {Input: "text", Allow: anyRole, Save: saveItemField("title")},
-		"priority": {Input: "select", Allow: anyRole, Save: saveItemField("priority"), Options: func() []list.Option { return opts(store.Priorities...) }},
+		"title":    {Input: "text", Allow: anyRole, Save: saveItemField("title"), Check: notBlank},
+		"priority": {Input: "select", Allow: anyRole, Save: saveItemField("priority"), Options: fixedOpts(store.Priorities...)},
+		"assignee": {Input: "select", Allow: anyRole, Save: saveItemField("assignee"), Options: userOpts},
+		"due_at":   {Input: "date", Allow: anyRole, Save: saveItemField("due_at"), Check: dateOrBlank},
 	},
 }
 
 var errBadValue = errors.New("bad value")
+
+// ciInput is a CI's editable fields as they stand.
+func ciInput(c store.CI) store.CIInput {
+	in := store.CIInput{Type: c.Type, Name: c.Name, Status: c.Status, Owner: c.Owner, Description: c.Description,
+		Tags: c.Tags, Attrs: map[string]string{}}
+	for k := range c.Attrs {
+		in.Attrs[k] = c.Attr(k)
+	}
+	return in
+}
+
+// splitTags reads a comma or space separated tag list, without repeats.
+func splitTags(value string) []string {
+	var tags []string
+	for _, t := range strings.FieldsFunc(value, func(c rune) bool { return c == ',' || c == ' ' }) {
+		if !slices.Contains(tags, t) {
+			tags = append(tags, t)
+		}
+	}
+	return tags
+}
 
 // saveCIField changes one field of a manual CI through UpdateCI, so it
 // keeps its history and audit entry.
@@ -751,11 +835,7 @@ func saveCIField(field string) func(s *Server, r *http.Request, id, value string
 		if err != nil {
 			return err
 		}
-		in := store.CIInput{Type: c.Type, Name: c.Name, Status: c.Status, Owner: c.Owner, Description: c.Description,
-			Tags: c.Tags, Attrs: map[string]string{}}
-		for k := range c.Attrs {
-			in.Attrs[k] = c.Attr(k)
-		}
+		in := ciInput(c)
 		value = strings.TrimSpace(value)
 		switch field {
 		case "owner":
@@ -766,12 +846,32 @@ func saveCIField(field string) func(s *Server, r *http.Request, id, value string
 			}
 			in.Status = value
 		case "tags":
-			in.Tags = nil
-			for _, t := range strings.FieldsFunc(value, func(c rune) bool { return c == ',' || c == ' ' }) {
-				if !slices.Contains(in.Tags, t) {
-					in.Tags = append(in.Tags, t)
-				}
+			in.Tags = splitTags(value)
+		}
+		return s.store.UpdateCI(r.Context(), s.actor(r), id, in)
+	}
+}
+
+// saveCITags adds the tags in value to a manual CI's, or removes them,
+// keeping its other tags. A CI it doesn't change isn't updated.
+func saveCITags(add bool) func(s *Server, r *http.Request, id, value string) error {
+	return func(s *Server, r *http.Request, id, value string) error {
+		c, err := s.store.GetCI(r.Context(), id)
+		if err != nil {
+			return err
+		}
+		in := ciInput(c)
+		in.Tags = slices.Clone(c.Tags)
+		for _, t := range splitTags(value) {
+			has := slices.Contains(in.Tags, t)
+			if add && !has {
+				in.Tags = append(in.Tags, t)
+			} else if !add && has {
+				in.Tags = slices.DeleteFunc(in.Tags, func(x string) bool { return x == t })
 			}
+		}
+		if slices.Equal(in.Tags, c.Tags) {
+			return nil
 		}
 		return s.store.UpdateCI(r.Context(), s.actor(r), id, in)
 	}
@@ -798,8 +898,21 @@ func saveItemField(field string) func(s *Server, r *http.Request, id, value stri
 				return errBadValue
 			}
 			in.Priority = value
+		case "assignee":
+			in.AssigneeID = value
+		case "due_at":
+			in.DueAt = time.Time{}
+			if value != "" {
+				if in.DueAt, err = time.Parse(time.DateOnly, value); err != nil {
+					return errBadValue
+				}
+			}
 		}
-		return s.store.UpdateWorkItem(r.Context(), s.actor(r), id, in)
+		err = s.store.UpdateWorkItem(r.Context(), s.actor(r), id, in)
+		if field == "assignee" && errors.Is(err, store.ErrNotFound) {
+			return errBadValue // the user is gone
+		}
+		return err
 	}
 }
 
@@ -911,18 +1024,33 @@ func (s *Server) listCellEdit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.renderCellEdit(w, http.StatusOK, t, row, f, ed, "")
+	s.renderCellEdit(w, r, http.StatusOK, t, row, f, ed, "")
 }
 
-func (s *Server) renderCellEdit(w http.ResponseWriter, status int, t *list.Table, row list.Row, f *list.Field, ed cellEditor, msg string) {
+func (s *Server) renderCellEdit(w http.ResponseWriter, r *http.Request, status int, t *list.Table, row list.Row, f *list.Field, ed cellEditor, msg string) {
 	c := s.cell(f, row.Values[0], row.Links[0])
 	v := cellEditView{Base: s.cfg.PublicURL.Path, Cell: c, Table: t.Key, ID: row.ID, Editor: ed, Value: c.Raw, Error: msg,
 		Tag: fmt.Sprintf("cell-%s-%s", row.ID, f.Key)}
 	if c.Tags != nil {
 		v.Value = strings.Join(c.Tags, ", ")
 	}
+	if d, ok := row.Values[0].(time.Time); ok && ed.Input == "date" && !d.IsZero() {
+		v.Value = d.UTC().Format(time.DateOnly) // as the item form reads it
+	}
 	if ed.Options != nil {
-		v.Options = ed.Options()
+		var err error
+		if v.Options, err = ed.Options(s, r.Context()); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		if t.Key == "work" && f.Key == "assignee" {
+			item, err := s.store.GetWorkItem(r.Context(), row.ID)
+			if err != nil {
+				s.serverError(w, r, err)
+				return
+			}
+			v.Value = item.AssigneeID
+		}
 	}
 	s.pages.partial(w, status, "", "list-cell-edit", v)
 }
@@ -932,13 +1060,17 @@ func (s *Server) listCellSave(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	err := ed.Save(s, r, row.ID, r.FormValue("value"))
+	value := r.FormValue("value")
+	err := s.checkValue(r.Context(), ed, value)
+	if err == nil {
+		err = ed.Save(s, r, row.ID, value)
+	}
 	switch {
 	case errors.Is(err, errBadValue):
-		s.renderCellEdit(w, http.StatusUnprocessableEntity, t, row, f, ed, "That value isn't allowed.")
+		s.renderCellEdit(w, r, http.StatusUnprocessableEntity, t, row, f, ed, "That value isn't allowed.")
 		return
 	case errors.Is(err, store.ErrNotManual):
-		s.renderCellEdit(w, http.StatusUnprocessableEntity, t, row, f, ed, "Discovery maintains this CI.")
+		s.renderCellEdit(w, r, http.StatusUnprocessableEntity, t, row, f, ed, "Discovery maintains this CI.")
 		return
 	case err != nil:
 		s.serverError(w, r, err)
@@ -957,14 +1089,44 @@ func (s *Server) listCellSave(w http.ResponseWriter, r *http.Request) {
 
 // bulkAction runs on the selected rows, or with Go, opens the page Go
 // returns for them (a change's form, which asks before anything runs).
-// Options, if any, are the values to pick from.
+// Options, if any, are the values to pick from; Input, if set, is the
+// kind of value typed instead (text, tags or date), which Check vets
+// before any row changes.
 type bulkAction struct {
 	Key      string
 	Label    string
 	Options  []list.Option
+	Input    string
+	Check    func(value string) error
 	Editable bool // only rows the table's EditExpr allows
 	Run      func(s *Server, r *http.Request, id, value string) error
 	Go       func(ids []string) string
+}
+
+// editorActions are a "Set <field>" action for each field of t the user may
+// edit in place, as the cell editor saves it. Tags are added or removed
+// (see bulkActions) rather than replaced across rows.
+func (s *Server) editorActions(ctx context.Context, t *list.Table, g rbac.Grants) []bulkAction {
+	eds := listEditors[t.Key]
+	var out []bulkAction
+	for _, f := range t.Fields {
+		ed, ok := eds[f.Key]
+		if !ok || ed.Input == "tags" || !ed.allow(g) {
+			continue
+		}
+		a := bulkAction{Key: "set:" + f.Key, Label: "Set " + strings.ToLower(f.Label), Check: ed.Check, Editable: true, Run: ed.Save}
+		if ed.Options != nil {
+			o, err := ed.Options(s, ctx)
+			if err != nil {
+				continue
+			}
+			a.Options = o
+		} else {
+			a.Input = ed.Input
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // changeFor is a bulk action's Go that opens the new-change form for the
@@ -976,14 +1138,16 @@ func changeFor(name, param string) func(ids []string) string {
 	}
 }
 
+// bulkActions are the actions on t's selected rows: its fields' editors
+// (editorActions), then what else the table offers.
 func (s *Server) bulkActions(ctx context.Context, t *list.Table, g rbac.Grants) []bulkAction {
+	edits := s.editorActions(ctx, t, g)
 	switch t.Key {
 	case "ci":
-		if g.Has(rbac.Operator) {
-			return []bulkAction{{Key: "status", Label: "Set status of agentless CIs", Options: opts(ciStatuses...),
-				Editable: true, Run: func(s *Server, r *http.Request, id, value string) error {
-					return saveCIField("status")(s, r, id, value)
-				}}}
+		if globalOperator(g) {
+			return append(edits,
+				bulkAction{Key: "add_tags", Label: "Add tags", Input: "tags", Check: notBlank, Editable: true, Run: saveCITags(true)},
+				bulkAction{Key: "remove_tags", Label: "Remove tags", Input: "tags", Check: notBlank, Editable: true, Run: saveCITags(false)})
 		}
 	case "work":
 		names, err := s.store.TransitionNames(ctx)
@@ -1000,12 +1164,7 @@ func (s *Server) bulkActions(ctx context.Context, t *list.Table, g rbac.Grants) 
 				transitions = append(transitions, list.Option{Value: n.Name + resolutionSep + res, Label: n.Name + ": " + res})
 			}
 		}
-		return []bulkAction{
-			{Key: "transition", Label: "Transition", Options: transitions, Run: bulkTransition},
-			{Key: "priority", Label: "Set priority", Options: opts(store.Priorities...), Run: func(s *Server, r *http.Request, id, value string) error {
-				return saveItemField("priority")(s, r, id, value)
-			}},
-		}
+		return append([]bulkAction{{Key: "transition", Label: "Transition", Options: transitions, Run: bulkTransition}}, edits...)
 	case "container":
 		if !g.HasAnywhere(rbac.Operator) {
 			return nil
@@ -1064,7 +1223,7 @@ func (s *Server) bulkActions(ctx context.Context, t *list.Table, g rbac.Grants) 
 			{Key: "remove_group", Label: "Remove from host group", Options: o, Run: edit(false)},
 		}
 	}
-	return nil
+	return edits
 }
 
 func (s *Server) listBulk(w http.ResponseWriter, r *http.Request) {
@@ -1079,11 +1238,11 @@ func (s *Server) listBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path = listBack(t.Key, path, r.FormValue("path"))
-	back, _ := url.ParseQuery(r.FormValue("back"))
-	if !back.Has("sort") {
-		back.Set("sort", t.Default.Sort.Field)
-	}
+	back, queryErr := url.ParseQuery(r.FormValue("back"))
 	done := func(param, msg string) {
+		if !back.Has("sort") {
+			back.Set("sort", t.Default.Sort.Field)
+		}
 		back.Set(param, msg)
 		http.Redirect(w, r, s.url(path+"?"+back.Encode()), http.StatusSeeOther)
 	}
@@ -1099,19 +1258,54 @@ func (s *Server) listBulk(w http.ResponseWriter, r *http.Request) {
 		done("error", "Pick a value for "+strings.ToLower(a.Label)+".")
 		return
 	}
-	ids := r.Form["id"]
-	if len(ids) == 0 {
-		done("error", "Select some rows first.")
+	if a.Check != nil && a.Check(value) != nil {
+		done("error", "That value isn't allowed for "+strings.ToLower(a.Label)+".")
 		return
 	}
-	if len(ids) > 1000 {
-		done("error", "Select at most 1000 rows at a time.")
-		return
-	}
-	rows, _, err := s.allowedRows(r, t, ids)
-	if err != nil {
-		s.serverError(w, r, err)
-		return
+	var rows []list.Row
+	skipped := 0
+	if r.FormValue("all") == "1" {
+		// Every row the list's query matches, not only the ticked ones. The
+		// query as the page sent it: a bare one is the table's default.
+		var total int
+		var bad bool
+		if queryErr != nil {
+			done("error", "Fix the list's conditions first.")
+			return
+		}
+		if host, expr := hostListScope(t.Key, path); host != "" {
+			t = onHost(t, expr, host)
+		}
+		rows, total, bad, err = s.matchingRows(r, t, back)
+		switch {
+		case err != nil:
+			s.serverError(w, r, err)
+			return
+		case bad:
+			done("error", "Fix the list's conditions first.")
+			return
+		case total > maxBulk:
+			done("error", fmt.Sprintf("That's %d %s; narrow the list to %d at most.", total, strings.ToLower(t.Label), maxBulk))
+			return
+		case total == 0:
+			done("error", "Nothing matches.")
+			return
+		}
+	} else {
+		ids := r.Form["id"]
+		if len(ids) == 0 {
+			done("error", "Select some rows first.")
+			return
+		}
+		if len(ids) > maxBulk {
+			done("error", fmt.Sprintf("Select at most %d rows at a time.", maxBulk))
+			return
+		}
+		if rows, _, err = s.allowedRows(r, t, ids); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		skipped = len(ids) - len(rows)
 	}
 	if a.Go != nil {
 		picked := make([]string, 0, len(rows))
@@ -1125,7 +1319,7 @@ func (s *Server) listBulk(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, s.url(a.Go(picked)), http.StatusSeeOther)
 		return
 	}
-	n, skipped := 0, len(ids)-len(rows)
+	n := 0
 	for _, row := range rows {
 		if a.Editable && !row.Editable {
 			skipped++
@@ -1135,6 +1329,10 @@ func (s *Server) listBulk(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, store.ErrNotManual) || errors.Is(err, store.ErrNotFound) {
 				skipped++
 				continue
+			}
+			if errors.Is(err, errBadValue) {
+				done("error", fmt.Sprintf("That value isn't allowed for %s; stopped after %s.", strings.ToLower(a.Label), plural(n, t.Noun)))
+				return
 			}
 			s.serverError(w, r, err)
 			return
@@ -1146,6 +1344,30 @@ func (s *Server) listBulk(w http.ResponseWriter, r *http.Request) {
 		msg += fmt.Sprintf(" Skipped %d that can't be changed here.", skipped)
 	}
 	done("notice", msg)
+}
+
+// maxBulk is the most rows one bulk action changes.
+const maxBulk = 1000
+
+// matchingRows runs a list's query, as its page encodes it, for a bulk
+// action on every row it matches (up to maxBulk). bad: the query has
+// problems, so it may not be what the viewer sees.
+func (s *Server) matchingRows(r *http.Request, t *list.Table, values url.Values) (rows []list.Row, total int, bad bool, err error) {
+	viewer, err := s.listViewer(r)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	q, problems := list.Parse(t, legacyValues(t, values))
+	if len(problems) > 0 {
+		return nil, 0, true, nil
+	}
+	q.Cols, q.GroupBy, q.Page = t.Default.Cols[:1], "", 0
+	st, err := list.Build(t, q, list.Options{Viewer: viewer, Now: time.Now(), Loc: s.cfg.Location, Limit: maxBulk})
+	if err != nil {
+		return nil, 0, false, err
+	}
+	res, err := s.store.ListRows(r.Context(), st)
+	return res.Rows, res.Total, false, err
 }
 
 // hideEmptyColumns drops the columns no row on the page has a value in,

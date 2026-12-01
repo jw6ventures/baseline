@@ -27,16 +27,25 @@ var hostLists = map[string]hostRelated{
 // hostListPath reports whether path is a host's related list of the
 // table, /hosts/{id}/containers, so a form posted from it may return there.
 func hostListPath(table, path string) bool {
+	host, _ := hostListScope(table, path)
+	return host != ""
+}
+
+// hostListScope returns the host and host expression for a related list path.
+func hostListScope(table, path string) (host, expr string) {
 	rest, ok := strings.CutPrefix(path, "/hosts/")
 	if !ok {
-		return false
+		return "", ""
 	}
 	id, tab, ok := strings.Cut(rest, "/")
 	if !ok || !validUUID(id) {
-		return false
+		return "", ""
 	}
 	l, ok := hostLists[tab]
-	return ok && l.Table == table
+	if !ok || l.Table != table {
+		return "", ""
+	}
+	return id, l.Host
 }
 
 // validUUID reports whether s looks like a CI id.
