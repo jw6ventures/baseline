@@ -1,13 +1,14 @@
 {{/* The action cards of the new-change and change model pickers, grouped
      by what they change: dict "Groups" []action.Group "Href" <form URL>
-     "Hosts" <host IDs to carry along, optional>. */}}
-{{define "action-picker"}}{{$hosts := .Hosts}}{{$href := .Href}}
+     "Hosts" <host IDs to carry along, optional> "Append" <the draft an
+     action is added to, optional>. */}}
+{{define "action-picker"}}{{$hosts := .Hosts}}{{$href := .Href}}{{$append := .Append}}
 {{range .Groups}}
 <section class="action-group">
   <h2>{{.Label}}</h2>
   <div class="cards">
   {{range .Specs}}
-    <a class="card" href="{{$href}}?action={{.Name}}{{range $hosts}}&amp;host={{.}}{{end}}">
+    <a class="card" href="{{$href}}?action={{.Name}}{{range $hosts}}&amp;host={{.}}{{end}}{{with $append}}&amp;append={{.}}{{end}}">
       <span class="badge risk-{{.Risk}}">{{.Risk}} risk</span>
       <strong>{{.Label}}</strong>
       <span class="mono">{{.Name}}</span>
@@ -248,6 +249,7 @@
 {{define "workload-chooser"}}{{$v := .V}}
 <form class="panel" method="get" action="{{.Base}}/changes/new" data-picker>
   <input type="hidden" name="action" value="{{$v.Spec.Name}}">
+  {{with $v.Append}}<input type="hidden" name="append" value="{{.ID}}">{{end}}
   <p>{{if eq $v.Spec.Name "k8s.set_image"}}Pick the workload whose images to change.{{else}}Pick the workload whose pod to delete.{{end}} The easiest way is the workload's own page, under Kubernetes.</p>
   {{if $v.Workloads}}
   <div class="inline-form picker-controls" data-picker-controls hidden>

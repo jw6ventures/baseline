@@ -3,9 +3,10 @@
 {{$v := .Body}}{{$f := $v.Form}}
 <h1>{{.Title}}</h1>
 {{with $v.Error}}<p class="notice bad">{{.}}</p>{{end}}
+{{with $v.Append}}<p class="muted">Step {{len .Stages | add 1}} of <a href="{{$.Base}}/changes/{{.ID}}">{{.Ref}}</a> · {{.Title}}. It starts once every job of the steps before it has ended, and is skipped on a host where one of those didn't succeed.</p>{{end}}
 {{if not $v.Spec.Name}}
-<p class="muted">Pick what to do. Everything runs as a job inside a change record. A Normal change runs once an approver approves it (approvers can approve their own; it's recorded as self-approval). An Emergency change needs one approver and runs even during a freeze. Standard changes come from a pre-approved <a href="{{.Base}}/change-models">change model</a>.</p>
-{{template "action-picker" (dict "Groups" $v.ActionGroups "Href" (print .Base "/changes/new") "Hosts" (index $f "host"))}}
+{{if not $v.Append}}<p class="muted">Pick what to do. Everything runs as a job inside a change record. A Normal change runs once an approver approves it (approvers can approve their own; it's recorded as self-approval). An Emergency change needs one approver and runs even during a freeze. Standard changes come from a pre-approved <a href="{{.Base}}/change-models">change model</a>. To do several things in one change, such as running a script and then updating a Compose stack, save the first as a draft and add the others to it.</p>{{end}}
+{{template "action-picker" (dict "Groups" $v.ActionGroups "Href" (print .Base "/changes/new") "Hosts" (index $f "host") "Append" ($f.Get "append"))}}
 {{else}}
 
 {{if and (eq $v.Spec.Name "script.run") (not $v.Script)}}
@@ -17,7 +18,7 @@
 {{else if and (or (eq $v.Spec.Name "k8s.set_image") (eq $v.Spec.Name "k8s.delete_pod")) (not $v.Workload)}}
 {{template "workload-chooser" (dict "Base" .Base "V" $v)}}
 {{else}}
-<form class="panel stack-form wide" method="post" action="{{.Base}}/changes">
+<form class="panel stack-form wide" method="post" action="{{.Base}}/changes{{with $v.Append}}/{{.ID}}/actions{{end}}">
   <input type="hidden" name="action" value="{{$v.Spec.Name}}">
   {{with $v.Model}}<input type="hidden" name="model" value="{{.ID}}">{{end}}
 
@@ -54,6 +55,13 @@
   {{template "action-params" (dict "Base" .Base "V" $v)}}
   {{end}}
 
+  {{if $v.Append}}
+  <div>
+    <button name="submit" value="add">Add to {{$v.Append.Ref}}</button>
+    <button class="secondary" name="submit" value="more">Add, then add another action</button>
+    <a href="{{.Base}}/changes/{{$v.Append.ID}}">Cancel</a>
+  </div>
+  {{else}}
   <label><span>Title <span class="muted small">(optional; describes the action by default)</span></span><input name="title" value="{{$v.Title}}" maxlength="200"></label>
   <label><span>Why <span class="muted small">(justification, kept with the change)</span></span><textarea name="justification" rows="2">{{$f.Get "justification"}}</textarea></label>
 
@@ -103,9 +111,11 @@
     <button name="submit" value="submit">Submit for approval</button>
     {{if $v.CanApprove}}<button name="submit" value="approve" title="You approve it yourself; the audit log records the self-approval">Submit and approve</button>{{end}}
     <button class="secondary" name="submit" value="draft">Save as draft</button>
+    <button class="secondary" name="submit" value="more" title="Saves the change as a draft and adds another action to it, which runs once this one has ended">Save as draft and add another action</button>
     {{end}}
     <a href="{{.Base}}/changes">Cancel</a>
   </div>
+  {{end}}
 </form>
 {{end}}
 {{end}}

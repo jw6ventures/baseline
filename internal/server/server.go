@@ -208,6 +208,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /changes/{id}/decide", s.page(anyRole, s.changeDecide))
 	mux.Handle("POST /changes/{id}/cancel", s.page(anyRole, s.changeCancel))
 	mux.Handle("POST /changes/{id}/submit", s.page(anyOperator, s.changeSubmit))
+	mux.Handle("POST /changes/{id}/actions", s.page(anyOperator, s.changeAddActions))
 	mux.Handle("POST /changes/{id}/close", s.page(anyRole, s.changeClose))
 	mux.Handle("GET /changes/{id}/edit", s.page(anyRole, s.changeEditPage))
 	mux.Handle("POST /changes/{id}/edit", s.page(anyRole, s.changeEdit))

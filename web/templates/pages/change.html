@@ -15,7 +15,11 @@
 <section class="panel">
   <h2>Plan</h2>
   <dl class="facts">
-    {{range $c.Plan}}<dt>Action</dt><dd>{{.Summary}} <span class="muted small mono">{{.Action}}</span></dd>{{end}}
+    {{$stages := $c.Stages}}{{if gt (len $stages) 1}}
+    {{range $i, $st := $stages}}<dt>Step {{add $i 1}}</dt><dd>{{range $j, $p := $st}}{{if $j}}<br>{{end}}{{$p.Summary}} <span class="muted small mono">{{$p.Action}}</span>{{end}}</dd>{{end}}
+    <dt></dt><dd class="muted small">Each step starts once every job of the one before has ended; a host where a step didn't succeed skips the steps after it.</dd>
+    {{else}}{{range $c.Plan}}<dt>Action</dt><dd>{{.Summary}} <span class="muted small mono">{{.Action}}</span></dd>{{end}}{{end}}
+    {{if $v.CanAddAction}}<dt></dt><dd><a class="button secondary small" href="{{.Base}}/changes/new?append={{$c.ID}}">Add an action</a> <span class="muted small">as step {{add (len $stages) 1}}, run once the ones before have ended</span></dd>{{end}}
     <dt>Hosts</dt><dd>{{range $i, $id := $c.HostIDs}}{{if $i}}, {{end}}<a href="{{$.Base}}/hosts/{{$id}}/jobs">{{index $c.HostNames $i}}</a>{{end}}</dd>
     <dt>Rollout</dt><dd>{{plural $c.Concurrency "host"}} at a time{{if $c.StopOnFailure}}, stopping at the first failure{{end}}</dd>
     {{with $c.Description}}<dt>Description</dt><dd class="pre">{{.}}</dd>{{end}}

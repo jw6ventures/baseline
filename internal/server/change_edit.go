@@ -426,6 +426,20 @@ func (s *Server) changeEvents(entries []store.AuditEntry) []changeEvent {
 			ev.What = "Closed"
 		case "change.window_closed":
 			ev.What = "The window closed with jobs left; they were skipped"
+		case "change.add_actions":
+			n, _ := d["stage"].(float64)
+			ev.What = "Added step " + strconv.Itoa(int(n))
+			acts, _ := d["actions"].([]any)
+			for _, a := range acts {
+				if s, ok := a.(string); ok {
+					ev.Details = append(ev.Details, s)
+				}
+			}
+			if rk, ok := d["risk"].(map[string]any); ok {
+				from, _ := rk["from"].(string)
+				to, _ := rk["to"].(string)
+				ev.Details = append(ev.Details, "risk raised: "+from+" → "+to)
+			}
 		case "change.edit":
 			ev.What = "Edited"
 			changes, _ := d["changes"].(map[string]any)

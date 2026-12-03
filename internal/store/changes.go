@@ -152,6 +152,23 @@ type PlanStep struct {
 	// and are skipped if one of those didn't succeed.
 	UpdateGroup string `json:"update_group,omitempty"`
 	UpdateOrder int    `json:"update_order,omitempty"`
+	// Stage numbers the actions of a change that stacks several (a script,
+	// then a stack update), from 0. A job waits until every job of the
+	// change in an earlier stage has ended, and is skipped when one on its
+	// host didn't succeed. The steps one action expands to share a stage.
+	Stage int `json:"stage,omitempty"`
+}
+
+// Stages groups the plan's steps by stage, in order.
+func (c Change) Stages() [][]PlanStep {
+	var out [][]PlanStep
+	for i, st := range c.Plan {
+		if i == 0 || st.Stage != c.Plan[i-1].Stage {
+			out = append(out, nil)
+		}
+		out[len(out)-1] = append(out[len(out)-1], st)
+	}
+	return out
 }
 
 // NewChange is a change to create, with the jobs that implement it.
@@ -399,30 +416,9 @@ func (s *Store) CreateChange(ctx context.Context, actor Actor, nc NewChange) (Ch
 			Scan(&id, &number); err != nil {
 			return mapErr(err)
 		}
-		var hosts []string
-		seq := 0
-		for _, st := range nc.Steps {
-			for _, h := range st.HostIDs {
-				seq++
-				var script sql.NullString
-				var version sql.NullInt64
-				if st.ScriptID != "" {
-					script = sql.NullString{String: st.ScriptID, Valid: true}
-					version = sql.NullInt64{Int64: int64(st.ScriptVersion), Valid: true}
-				}
-				timeout := action.Timeout(st.Action, st.Params)
-				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO job (change_id, seq, host, action, params, script_id, script_version, timeout_s, requested_by,
-					                 update_group, update_order)
-					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-					id, seq, h, st.Action, string(st.Params), script, version, int(timeout.Seconds()), userID,
-					st.UpdateGroup, st.UpdateOrder); err != nil {
-					return mapErr(err)
-				}
-				if !slices.Contains(hosts, h) {
-					hosts = append(hosts, h)
-				}
-			}
+		hosts, seq, err := insertJobs(ctx, tx, id, userID, nc.Steps, 0)
+		if err != nil {
+			return err
 		}
 		if err := insertRevisions(ctx, tx, id, userID, nc.Revisions); err != nil {
 			return err
@@ -464,6 +460,118 @@ func (s *Store) CreateChange(ctx context.Context, actor Actor, nc NewChange) (Ch
 			return decide(ctx, tx, actor, id, "approve", "")
 		}
 		return nil
+	})
+	if err != nil {
+		return Change{}, err
+	}
+	return s.GetChange(ctx, id)
+}
+
+// insertJobs queues a job for each step and host of a change, numbered
+// after seq. It returns the hosts, in order, and the last number.
+func insertJobs(ctx context.Context, tx *sql.Tx, changeID string, userID sql.NullString, steps []PlanStep, seq int) ([]string, int, error) {
+	var hosts []string
+	for _, st := range steps {
+		for _, h := range st.HostIDs {
+			seq++
+			var script sql.NullString
+			var version sql.NullInt64
+			if st.ScriptID != "" {
+				script = sql.NullString{String: st.ScriptID, Valid: true}
+				version = sql.NullInt64{Int64: int64(st.ScriptVersion), Valid: true}
+			}
+			timeout := action.Timeout(st.Action, st.Params)
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO job (change_id, seq, host, action, params, script_id, script_version, timeout_s, requested_by,
+				                 update_group, update_order, stage)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+				changeID, seq, h, st.Action, string(st.Params), script, version, int(timeout.Seconds()), userID,
+				st.UpdateGroup, st.UpdateOrder, st.Stage); err != nil {
+				return nil, 0, mapErr(err)
+			}
+			if !slices.Contains(hosts, h) {
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	return hosts, seq, nil
+}
+
+// ChangeActions are actions added to a draft (AddChangeActions).
+type ChangeActions struct {
+	Steps []PlanStep // Params already validated (action.Validate)
+	// CIs are affected CIs beside the hosts, e.g. a Compose stack.
+	CIs       []string
+	Revisions []ComposeRevision
+	Manifests []Manifest
+	// Risk is the actions' risk: the change's is raised to it, never
+	// lowered.
+	Risk action.Risk
+}
+
+// AddChangeActions adds actions to a draft as its next stage: their jobs
+// wait until every job of the stages before has ended. Only the draft's
+// requester adds to it; it's recorded as change.add_actions.
+func (s *Store) AddChangeActions(ctx context.Context, actor Actor, id string, a ChangeActions) (Change, error) {
+	if len(a.Steps) == 0 {
+		return Change{}, errors.New("add at least one action")
+	}
+	userID := actor.userID()
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		c, err := scanChange(tx.QueryRowContext(ctx, `SELECT `+changeCols+changeFrom+` WHERE c.id = $1 FOR UPDATE OF c`, id))
+		if err != nil {
+			return mapErr(err)
+		}
+		if c.State != ChangeDraft || !userID.Valid || c.RequestedBy != userID.String {
+			return ErrState
+		}
+		stage := 0
+		for _, st := range c.Plan {
+			stage = max(stage, st.Stage+1)
+		}
+		steps := slices.Clone(a.Steps)
+		var summary []string
+		for i := range steps {
+			steps[i].Stage = stage
+			summary = append(summary, steps[i].Summary)
+		}
+		var last int
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(seq), 0) FROM job WHERE change_id = $1`, id).Scan(&last); err != nil {
+			return err
+		}
+		hosts, seq, err := insertJobs(ctx, tx, id, userID, steps, last)
+		if err != nil {
+			return err
+		}
+		if err := insertRevisions(ctx, tx, id, userID, a.Revisions); err != nil {
+			return err
+		}
+		if err := insertManifests(ctx, tx, id, userID, a.Manifests); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO change_ci (change_id, ci_id) SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING`,
+			id, pq.Array(append(slices.Clone(hosts), a.CIs...))); err != nil {
+			return mapErr(err)
+		}
+		plan, err := json.Marshal(append(slices.Clone(c.Plan), steps...))
+		if err != nil {
+			return err
+		}
+		risk := c.Risk
+		if slices.Index(action.Risks, a.Risk) > slices.Index(action.Risks, action.Risk(risk)) {
+			risk = string(a.Risk)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE change SET implementation_plan = $2, risk = $3, updated_at = now() WHERE id = $1`,
+			id, string(plan), risk); err != nil {
+			return err
+		}
+		details := map[string]any{"number": c.Ref(), "stage": stage + 1, "actions": summary, "hosts": hosts, "jobs": seq - last}
+		if risk != c.Risk {
+			details["risk"] = map[string]any{"from": c.Risk, "to": risk}
+		}
+		return appendAudit(ctx, tx, actor, AuditEvent{Action: "change.add_actions", ObjectType: "change", ObjectID: id,
+			Details: details})
 	})
 	if err != nil {
 		return Change{}, err

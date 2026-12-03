@@ -140,6 +140,7 @@ All paths are under `/api/v1`.
 | `PATCH /changes/{id}` | Edits a change that hasn't started (draft, submitted, approved or scheduled; `409` otherwise): `title`, `description`, `justification`, `backout_plan`, `test_plan`, `risk`, `impact` (not on Standard changes), `required_approvals` (Normal only), `concurrency`, `stop_on_failure`, `window` (`""` for none), `not_before` (RFC 3339, or `null` to start as soon as it can) and `on_window_end`; on a `compose.deploy` or `compose.edit` change, also `compose` and `env`, the files it writes, as text (operators of its host only; a deploy's `env` `""` writes no .env, and an edit changes only the files it already writes). What it runs and where can't change. Editing its risk, impact, schedule, rollout or files withdraws the approvals given so far (`withdrawn` on each in `approvals`) and it waits for approvers again; the API never approves. Who may: as cancel. |
 | `POST /changes/{id}/escalate` | Makes an open change an Emergency change: `{"reason": "..."}` (`422` without). Its window and `not_before` are dropped, so it runs as soon as one approver approves it, ignoring freezes, and it needs a review before it closes. The approvals given so far are withdrawn. `409` for an Emergency change, one that has ended, or one in progress (escalate that in the UI, as an approver). Who may: as cancel. |
 | `POST /changes/{id}/submit` | Submits a draft for approval. Only its requester may; `409` otherwise. |
+| `POST /changes/{id}/actions` | Adds an action to a draft as its next step, run once every job of the steps before has ended: one action named as in `POST /changes` (`action`, `hosts`, `params`, `stacks`, `containers`, `workloads`; §4). Only its requester may (`403`); `409` once it isn't a draft. Returns the change. |
 | `POST /changes/{id}/cancel` | Cancels an open change, asking its running jobs to stop; `{"reason": "..."}` is optional. Its requester, an approver on all its hosts or an admin may; `409` once it has ended. |
 | `POST /changes/{id}/close` | Closes a change that has ended (implemented, failed, rolled back or in review). One that didn't end implemented needs `{"review": "..."}`, its post-implementation review (`422` without). Who may: as cancel. |
 | `GET /change-models` | Change models; `action`, `state`. |
@@ -234,6 +235,19 @@ token holder can't approve their own work.
 | `planned_start` | An RFC 3339 time to hold the change until. |
 | `on_window_end` | `carry_over` (default) or `fail`: what happens to hosts left when the window closes. |
 | `draft` | Save without submitting; `POST /changes/{id}/submit` later. |
+| `actions` | Several actions in one change instead of the one above: a list of objects each naming one action like the top level (`action`, `hosts`, `params`, `containers`, `stacks`, `workloads`, and their shorthands). They run in order: each starts once every job of the one before has ended, and a host where a job didn't succeed skips the later ones (docs/change-management.md §2.2). Not with `model`. Risk defaults to the highest action's, raised with the hosts; the title to the actions', joined with "then". A bad action is `422` naming it (`actions[1]: ...`). |
+
+A change that runs a script and then updates a Compose stack:
+
+```json
+{
+  "actions": [
+    {"action": "script.run", "hosts": ["<host id>"], "params": {"script_id": "<script id>"}},
+    {"action": "compose.update", "stack": "<stack ci id>"}
+  ],
+  "justification": "migrate the database before the new release"
+}
+```
 
 A request a freeze or the window's schedule rules out is `422` with the
 reason, as the form would say it.

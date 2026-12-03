@@ -13,11 +13,8 @@ import (
 	"github.com/jw6ventures/baseline/internal/store"
 )
 
-// changeRequest is the body of POST /api/v1/changes. It mirrors the
-// new-change form: one action on some hosts, with the record's text and
-// schedule. The API submits the change for approval (or saves a draft);
-// it never approves one.
-type changeRequest struct {
+// actionRequest is one action of a change request: what to do, and where.
+type actionRequest struct {
 	Action string          `json:"action"`
 	Hosts  []string        `json:"hosts"`
 	Params json.RawMessage `json:"params"`
@@ -35,6 +32,23 @@ type changeRequest struct {
 	// them. k8s.set_image and k8s.delete_pod take one.
 	Workloads []string `json:"workloads"`
 	Workload  string   `json:"workload"` // shorthand for one
+}
+
+func (a actionRequest) empty() bool {
+	return a.Action == "" && len(a.Hosts) == 0 && len(a.Params) == 0 && len(a.Containers) == 0 && a.Container == "" &&
+		len(a.Stacks) == 0 && a.Stack == "" && len(a.Workloads) == 0 && a.Workload == ""
+}
+
+// changeRequest is the body of POST /api/v1/changes. It mirrors the
+// new-change form: one action on some hosts, with the record's text and
+// schedule. The API submits the change for approval (or saves a draft);
+// it never approves one.
+type changeRequest struct {
+	actionRequest
+	// Actions stack several actions in one change instead of the one
+	// above, each named like it: they run in order, each once every job of
+	// the one before has ended.
+	Actions []actionRequest `json:"actions"`
 	// Model makes a Standard change from an approved change model, which
 	// fixes the action and its parameters.
 	Model string `json:"model"`
@@ -83,11 +97,53 @@ func bad(format string, args ...any) error {
 	return failf(http.StatusUnprocessableEntity, format, args...)
 }
 
+// apiChangeAddAction is POST /api/v1/changes/{id}/actions: one more action
+// for a draft, which runs once every job of the ones before has ended.
+func (s *Server) apiChangeAddAction(w http.ResponseWriter, r *http.Request) {
+	c, hosts, err := s.apiLoadChange(r, r.PathValue("id"))
+	if err != nil {
+		s.respond(w, r, nil, err)
+		return
+	}
+	var req actionRequest
+	if err := readJSON(r, &req); err != nil {
+		s.respond(w, r, nil, err)
+		return
+	}
+	switch {
+	case c.State != store.ChangeDraft:
+		apiError(w, http.StatusConflict, "actions are added to drafts only; this change is "+c.State)
+		return
+	case !mayAddActions(principal(r), c):
+		apiError(w, http.StatusForbidden, "only the requester adds actions to a draft")
+		return
+	}
+	a, err := s.apiAction(r, req, nil, hosts)
+	if err != nil {
+		s.respond(w, r, nil, err)
+		return
+	}
+	c, err = s.store.AddChangeActions(r.Context(), s.actor(r), c.ID, a.changeActions())
+	if errors.Is(err, store.ErrState) {
+		apiError(w, http.StatusConflict, "actions are added to drafts only, by their requester")
+		return
+	}
+	if err != nil {
+		s.apiServerError(w, r, err)
+		return
+	}
+	out, err := s.changeDetail(r, c)
+	if err != nil {
+		s.apiServerError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 // createChangeFromAPI validates the request the way changeCreate validates
 // the form, and creates the change submitted (or as a draft).
 func (s *Server) createChangeFromAPI(r *http.Request, req changeRequest) (store.Change, error) {
 	ctx := r.Context()
-	p := principal(r)
 	var zero store.Change
 	hosts, err := s.hostIndex(r)
 	if err != nil {
@@ -95,6 +151,9 @@ func (s *Server) createChangeFromAPI(r *http.Request, req changeRequest) (store.
 	}
 	var model *store.ChangeModel
 	if req.Model != "" {
+		if len(req.Actions) > 0 {
+			return zero, bad("a Standard change runs its model's action; leave actions out")
+		}
 		m, err := s.store.GetChangeModel(ctx, req.Model)
 		if err != nil || !m.Approved() {
 			return zero, bad("that change model isn't approved (any more)")
@@ -104,208 +163,30 @@ func (s *Server) createChangeFromAPI(r *http.Request, req changeRequest) (store.
 		}
 		req.Action, model = m.Action, &m
 	}
-	spec, ok := action.Get(req.Action)
-	if !ok {
-		return zero, bad("pick an action: one of %s", strings.Join(action.Names, ", "))
-	}
-	if req.Stack != "" {
-		req.Stacks = append(req.Stacks, req.Stack)
-	}
-	if req.Container != "" {
-		req.Containers = append(req.Containers, req.Container)
-	}
-	// Compose changes and container restarts name stacks or containers, and
-	// get a step for each; their hosts follow.
-	var stacks []store.Stack
-	var containers []store.ContainerRow
-	var fileStep *store.PlanStep
-	var revs []store.ComposeRevision
-	var fileCI, fileObject string
-	var manifests []store.Manifest
-	var wsteps []store.PlanStep
-	var wcis, wobjects []string
-	if req.Workload != "" {
-		req.Workloads = append(req.Workloads, req.Workload)
-	}
-	if len(req.Workloads) > 0 && !action.IsK8sWorkloadAction(spec.Name) {
-		return zero, bad("workloads only apply to the k8s.* workload actions")
-	}
-	switch {
-	case spec.Name == action.K8sDeploy || spec.Name == action.K8sEdit:
-		if model != nil {
-			return zero, bad("Kubernetes manifests don't come from change models")
+	var actions plannedActions
+	if len(req.Actions) > 0 {
+		if !req.actionRequest.empty() {
+			return zero, bad("name the change's actions in actions, or its one action beside them, not both")
 		}
-		in, err := apiManifest(spec, req)
+		for i, ar := range req.Actions {
+			a, err := s.apiAction(r, ar, nil, hosts)
+			var f *apiFail
+			if errors.As(err, &f) {
+				return zero, bad("actions[%d]: %s", i, f.msg)
+			}
+			if err != nil {
+				return zero, err
+			}
+			actions = append(actions, a)
+		}
+	} else {
+		a, err := s.apiAction(r, req.actionRequest, model, hosts)
 		if err != nil {
 			return zero, err
 		}
-		step, rev, ci, err := s.manifestPlan(r, spec, in, hosts)
-		if err != nil {
-			return zero, bad("%s", err)
-		}
-		fileStep, manifests, fileCI, fileObject = &step, []store.Manifest{rev}, ci, rev.Bundle
-		req.Hosts = step.HostIDs
-	case action.IsK8sWorkloadAction(spec.Name):
-		if model != nil {
-			return zero, bad("Kubernetes actions don't come from change models")
-		}
-		if len(req.Hosts) > 0 || len(req.Stacks) > 0 || len(req.Containers) > 0 {
-			return zero, bad("a %s change names workloads (workloads); their cluster agents follow", spec.Name)
-		}
-		var in k8sInput
-		if len(req.Params) > 0 {
-			if err := strictUnmarshal(req.Params, &in); err != nil {
-				return zero, bad("%s (the workload names kind, namespace and name)", err)
-			}
-		}
-		ws, err := s.loadWorkloads(r, spec, req.Workloads, hosts)
-		if err != nil {
-			return zero, bad("%s", err)
-		}
-		if wsteps, wcis, wobjects, err = workloadSteps(spec, ws, in); err != nil {
-			return zero, bad("%s", err)
-		}
-		for _, wl := range ws {
-			req.Hosts = append(req.Hosts, wl.HostID)
-		}
-	case spec.OwnForm:
-		if model != nil {
-			return zero, bad("deploys and edits of Compose stacks don't come from change models")
-		}
-		in, err := apiStackFiles(spec, req)
-		if err != nil {
-			return zero, err
-		}
-		step, rev, ci, object, err := s.stackFilesPlan(r, spec, in, hosts)
-		if err != nil {
-			return zero, bad("%s", err)
-		}
-		fileStep, revs, fileCI, fileObject = &step, []store.ComposeRevision{rev}, ci, object
-		req.Hosts = step.HostIDs
-	case spec.Category == action.CategoryCompose:
-		if len(req.Stacks) == 0 {
-			return zero, bad("a %s change names Compose stacks (stacks)", spec.Name)
-		}
-		req.Hosts = nil
-		for _, id := range slices.Compact(slices.Sorted(slices.Values(req.Stacks))) {
-			st, err := s.store.GetStack(ctx, id)
-			if err != nil {
-				return zero, bad("no such Compose stack: %s", id)
-			}
-			if ok, why := st.Can(spec.Name); !ok {
-				return zero, bad("Baseline can't %s %s on %s: %s", stackVerb(spec.Name), st.Project, st.Hostname, why)
-			}
-			if model != nil && st.ModelID != model.ID {
-				return zero, bad("%s's updates don't run under that change model; an approver sets it on the stack's page", st.Project)
-			}
-			stacks = append(stacks, st)
-			req.Hosts = append(req.Hosts, st.HostID)
-		}
-		slices.SortFunc(stacks, func(a, b store.Stack) int {
-			return strings.Compare(strings.ToLower(a.Hostname)+"\x00"+a.Project, strings.ToLower(b.Hostname)+"\x00"+b.Project)
-		})
-	case len(req.Stacks) > 0:
-		return zero, bad("stacks only apply to compose.* changes")
-	case len(req.Containers) > 0 && spec.Name != action.ContainerRestart:
-		return zero, bad("containers only apply to container.restart")
-	case len(req.Containers) > 0:
-		if len(req.Params) > 0 && string(req.Params) != "{}" {
-			return zero, bad("containers name the containers; leave params out")
-		}
-		req.Hosts = nil
-		for _, id := range slices.Compact(slices.Sorted(slices.Values(req.Containers))) {
-			c, err := s.store.GetContainer(ctx, id)
-			if err != nil {
-				return zero, bad("no such container: %s", id)
-			}
-			containers = append(containers, c)
-			req.Hosts = append(req.Hosts, c.HostID)
-		}
-		slices.SortFunc(containers, func(a, b store.ContainerRow) int {
-			return strings.Compare(strings.ToLower(a.Hostname)+"\x00"+a.Name, strings.ToLower(b.Hostname)+"\x00"+b.Name)
-		})
+		actions = plannedActions{a}
 	}
-	targets := slices.Compact(slices.Sorted(slices.Values(req.Hosts)))
-	if len(targets) == 0 {
-		return zero, bad("pick at least one host (hosts)")
-	}
-	if spec.Name == action.ContainerRestart && containers == nil && len(targets) != 1 {
-		return zero, bad("a container lives on one host")
-	}
-	names, err := checkTargets(p.Grants, spec, targets, hosts)
-	if err != nil {
-		return zero, bad("%s", err)
-	}
-
-	var steps []store.PlanStep
-	var cis, objects []string // affected CIs beside the hosts, and their names
-	var risk action.Risk
-	switch {
-	case fileStep != nil:
-		steps, risk, objects = []store.PlanStep{*fileStep}, spec.Risk, []string{fileObject}
-		if fileCI != "" {
-			cis = []string{fileCI}
-		}
-	case wsteps != nil:
-		steps, cis, objects, risk = wsteps, wcis, wobjects, spec.Risk
-	case stacks != nil:
-		for _, st := range stacks {
-			var step store.PlanStep
-			if model != nil {
-				step, risk, err = s.modelStep(*model, &st)
-			} else {
-				step, risk, err = s.apiPlanStep(r, spec, req.Params, &st)
-			}
-			if err == nil {
-				err = checkDest(step, hosts[st.HostID])
-			}
-			if err != nil {
-				return zero, bad("%s: %s", st.Project, err)
-			}
-			step.HostIDs = []string{st.HostID}
-			steps, cis, objects = append(steps, step), append(cis, st.CIID), append(objects, st.Project)
-		}
-		if spec.Name == action.ComposeUpdate {
-			if steps, cis, objects, err = s.withGroups(ctx, p.Grants, hosts, model, stacks, steps); err != nil {
-				return zero, bad("%s", err)
-			}
-			targets = stepHosts(steps)
-			if names, err = checkTargets(p.Grants, spec, targets, hosts); err != nil {
-				return zero, bad("%s", err)
-			}
-		}
-	case containers != nil:
-		for _, c := range containers {
-			raw, _ := json.Marshal(action.ContainerParams{Engine: c.Engine, Name: c.Name})
-			norm, err := action.Validate(spec.Name, raw)
-			if err != nil {
-				return zero, bad("%s: %s", c.Name, err)
-			}
-			steps = append(steps, store.PlanStep{Action: spec.Name, Params: norm, Summary: action.Describe(spec.Name, norm),
-				HostIDs: []string{c.HostID}})
-			cis, objects = append(cis, c.CIID), append(objects, c.Name)
-		}
-		risk = spec.Risk
-	default:
-		var step store.PlanStep
-		if model != nil {
-			step, risk, err = s.modelStep(*model, nil)
-			if err == nil && action.NeedsPin(spec.Name, step.Params) {
-				for _, id := range targets {
-					if !slices.Contains(hosts[id].Capabilities, action.CapPkgPin) {
-						err = errors.New(hosts[id].DisplayName() + "'s agent can't pin versions; update it")
-					}
-				}
-			}
-		} else {
-			step, risk, err = s.apiPlanStep(r, spec, req.Params, nil)
-		}
-		if err != nil {
-			return zero, bad("%s", err)
-		}
-		step.HostIDs = targets
-		steps = []store.PlanStep{step}
-	}
+	targets := actions.targets()
 
 	kind := store.KindNormal
 	switch {
@@ -322,13 +203,14 @@ func (s *Server) createChangeFromAPI(r *http.Request, req changeRequest) (store.
 	default:
 		return zero, bad("kind must be normal, emergency or standard")
 	}
+	risk := actions[0].risk // a model's
 	if model == nil {
 		if req.Risk != "" {
 			if risk, err = action.ParseRisk(req.Risk); err != nil {
 				return zero, bad("risk must be low, medium or high")
 			}
 		} else {
-			risk = action.SuggestRisk([]action.Risk{risk}, max(len(targets), len(steps)))
+			risk = actions.suggestRisk()
 		}
 	} else if req.Risk != "" {
 		return zero, bad("a Standard change's risk comes from its model")
@@ -338,10 +220,10 @@ func (s *Server) createChangeFromAPI(r *http.Request, req changeRequest) (store.
 		Kind: kind, Description: strings.TrimSpace(req.Description), Justification: strings.TrimSpace(req.Justification),
 		Risk: risk, BackoutPlan: strings.TrimSpace(req.BackoutPlan), TestPlan: strings.TrimSpace(req.TestPlan),
 		StopOnFailure: req.StopOnFailure == nil || *req.StopOnFailure,
-		Steps:         steps, Draft: draft, CIs: cis, Revisions: revs, Manifests: manifests,
-		WindowID: req.Window, OnWindowEnd: store.WindowCarryOver,
+		Draft:         draft, WindowID: req.Window, OnWindowEnd: store.WindowCarryOver,
 		RequiredApprovals: req.RequiredApprovals, Concurrency: max(req.Concurrency, 1),
 	}
+	actions.newChange(&nc)
 	if model != nil {
 		nc.ModelID = model.ID
 	}
@@ -377,7 +259,7 @@ func (s *Server) createChangeFromAPI(r *http.Request, req changeRequest) (store.
 	}
 	nc.Title = strings.TrimSpace(req.Title)
 	if nc.Title == "" {
-		nc.Title = changeTitle(spec, steps, objects, names)
+		nc.Title = actions.title()
 	}
 	if len(nc.Title) > 200 {
 		nc.Title = nc.Title[:200]
@@ -394,6 +276,216 @@ func (s *Server) createChangeFromAPI(r *http.Request, req changeRequest) (store.
 		s.nudgeJobs()
 	}
 	return c, nil
+}
+
+// apiAction reads one action of a request and its targets, the way
+// formAction reads the form's.
+func (s *Server) apiAction(r *http.Request, req actionRequest, model *store.ChangeModel, hosts map[string]store.Host) (plannedAction, error) {
+	ctx := r.Context()
+	p := principal(r)
+	spec, ok := action.Get(req.Action)
+	if !ok {
+		return plannedAction{}, bad("pick an action: one of %s", strings.Join(action.Names, ", "))
+	}
+	a := plannedAction{spec: spec}
+	if req.Stack != "" {
+		req.Stacks = append(req.Stacks, req.Stack)
+	}
+	if req.Container != "" {
+		req.Containers = append(req.Containers, req.Container)
+	}
+	// Compose changes and container restarts name stacks or containers, and
+	// get a step for each; their hosts follow.
+	var stacks []store.Stack
+	var containers []store.ContainerRow
+	var fileStep *store.PlanStep
+	var fileCI, fileObject string
+	var wsteps []store.PlanStep
+	var wcis, wobjects []string
+	if req.Workload != "" {
+		req.Workloads = append(req.Workloads, req.Workload)
+	}
+	if len(req.Workloads) > 0 && !action.IsK8sWorkloadAction(spec.Name) {
+		return a, bad("workloads only apply to the k8s.* workload actions")
+	}
+	switch {
+	case spec.Name == action.K8sDeploy || spec.Name == action.K8sEdit:
+		if model != nil {
+			return a, bad("Kubernetes manifests don't come from change models")
+		}
+		in, err := apiManifest(spec, req)
+		if err != nil {
+			return a, err
+		}
+		step, rev, ci, err := s.manifestPlan(r, spec, in, hosts)
+		if err != nil {
+			return a, bad("%s", err)
+		}
+		fileStep, a.manifests, fileCI, fileObject = &step, []store.Manifest{rev}, ci, rev.Bundle
+		req.Hosts = step.HostIDs
+	case action.IsK8sWorkloadAction(spec.Name):
+		if model != nil {
+			return a, bad("Kubernetes actions don't come from change models")
+		}
+		if len(req.Hosts) > 0 || len(req.Stacks) > 0 || len(req.Containers) > 0 {
+			return a, bad("a %s change names workloads (workloads); their cluster agents follow", spec.Name)
+		}
+		var in k8sInput
+		if len(req.Params) > 0 {
+			if err := strictUnmarshal(req.Params, &in); err != nil {
+				return a, bad("%s (the workload names kind, namespace and name)", err)
+			}
+		}
+		ws, err := s.loadWorkloads(r, spec, req.Workloads, hosts)
+		if err != nil {
+			return a, bad("%s", err)
+		}
+		if wsteps, wcis, wobjects, err = workloadSteps(spec, ws, in); err != nil {
+			return a, bad("%s", err)
+		}
+		for _, wl := range ws {
+			req.Hosts = append(req.Hosts, wl.HostID)
+		}
+	case spec.OwnForm:
+		if model != nil {
+			return a, bad("deploys and edits of Compose stacks don't come from change models")
+		}
+		in, err := apiStackFiles(spec, req)
+		if err != nil {
+			return a, err
+		}
+		step, rev, ci, object, err := s.stackFilesPlan(r, spec, in, hosts)
+		if err != nil {
+			return a, bad("%s", err)
+		}
+		fileStep, a.revs, fileCI, fileObject = &step, []store.ComposeRevision{rev}, ci, object
+		req.Hosts = step.HostIDs
+	case spec.Category == action.CategoryCompose:
+		if len(req.Stacks) == 0 {
+			return a, bad("a %s change names Compose stacks (stacks)", spec.Name)
+		}
+		req.Hosts = nil
+		for _, id := range slices.Compact(slices.Sorted(slices.Values(req.Stacks))) {
+			st, err := s.store.GetStack(ctx, id)
+			if err != nil {
+				return a, bad("no such Compose stack: %s", id)
+			}
+			if ok, why := st.Can(spec.Name); !ok {
+				return a, bad("Baseline can't %s %s on %s: %s", stackVerb(spec.Name), st.Project, st.Hostname, why)
+			}
+			if model != nil && st.ModelID != model.ID {
+				return a, bad("%s's updates don't run under that change model; an approver sets it on the stack's page", st.Project)
+			}
+			stacks = append(stacks, st)
+			req.Hosts = append(req.Hosts, st.HostID)
+		}
+		slices.SortFunc(stacks, func(a, b store.Stack) int {
+			return strings.Compare(strings.ToLower(a.Hostname)+"\x00"+a.Project, strings.ToLower(b.Hostname)+"\x00"+b.Project)
+		})
+	case len(req.Stacks) > 0:
+		return a, bad("stacks only apply to compose.* changes")
+	case len(req.Containers) > 0 && spec.Name != action.ContainerRestart:
+		return a, bad("containers only apply to container.restart")
+	case len(req.Containers) > 0:
+		if len(req.Params) > 0 && string(req.Params) != "{}" {
+			return a, bad("containers name the containers; leave params out")
+		}
+		req.Hosts = nil
+		for _, id := range slices.Compact(slices.Sorted(slices.Values(req.Containers))) {
+			c, err := s.store.GetContainer(ctx, id)
+			if err != nil {
+				return a, bad("no such container: %s", id)
+			}
+			containers = append(containers, c)
+			req.Hosts = append(req.Hosts, c.HostID)
+		}
+		slices.SortFunc(containers, func(a, b store.ContainerRow) int {
+			return strings.Compare(strings.ToLower(a.Hostname)+"\x00"+a.Name, strings.ToLower(b.Hostname)+"\x00"+b.Name)
+		})
+	}
+	targets := slices.Compact(slices.Sorted(slices.Values(req.Hosts)))
+	if len(targets) == 0 {
+		return a, bad("pick at least one host (hosts)")
+	}
+	if spec.Name == action.ContainerRestart && containers == nil && len(targets) != 1 {
+		return a, bad("a container lives on one host")
+	}
+	names, err := checkTargets(p.Grants, spec, targets, hosts)
+	if err != nil {
+		return a, bad("%s", err)
+	}
+
+	var steps []store.PlanStep
+	var cis, objects []string // affected CIs beside the hosts, and their names
+	var risk action.Risk
+	switch {
+	case fileStep != nil:
+		steps, risk, objects = []store.PlanStep{*fileStep}, spec.Risk, []string{fileObject}
+		if fileCI != "" {
+			cis = []string{fileCI}
+		}
+	case wsteps != nil:
+		steps, cis, objects, risk = wsteps, wcis, wobjects, spec.Risk
+	case stacks != nil:
+		for _, st := range stacks {
+			var step store.PlanStep
+			if model != nil {
+				step, risk, err = s.modelStep(*model, &st)
+			} else {
+				step, risk, err = s.apiPlanStep(r, spec, req.Params, &st)
+			}
+			if err == nil {
+				err = checkDest(step, hosts[st.HostID])
+			}
+			if err != nil {
+				return a, bad("%s: %s", st.Project, err)
+			}
+			step.HostIDs = []string{st.HostID}
+			steps, cis, objects = append(steps, step), append(cis, st.CIID), append(objects, st.Project)
+		}
+		if spec.Name == action.ComposeUpdate {
+			if steps, cis, objects, err = s.withGroups(ctx, p.Grants, hosts, model, stacks, steps); err != nil {
+				return a, bad("%s", err)
+			}
+			targets = stepHosts(steps)
+			if names, err = checkTargets(p.Grants, spec, targets, hosts); err != nil {
+				return a, bad("%s", err)
+			}
+		}
+	case containers != nil:
+		for _, c := range containers {
+			raw, _ := json.Marshal(action.ContainerParams{Engine: c.Engine, Name: c.Name})
+			norm, err := action.Validate(spec.Name, raw)
+			if err != nil {
+				return a, bad("%s: %s", c.Name, err)
+			}
+			steps = append(steps, store.PlanStep{Action: spec.Name, Params: norm, Summary: action.Describe(spec.Name, norm),
+				HostIDs: []string{c.HostID}})
+			cis, objects = append(cis, c.CIID), append(objects, c.Name)
+		}
+		risk = spec.Risk
+	default:
+		var step store.PlanStep
+		if model != nil {
+			step, risk, err = s.modelStep(*model, nil)
+			if err == nil && action.NeedsPin(spec.Name, step.Params) {
+				for _, id := range targets {
+					if !slices.Contains(hosts[id].Capabilities, action.CapPkgPin) {
+						err = errors.New(hosts[id].DisplayName() + "'s agent can't pin versions; update it")
+					}
+				}
+			}
+		} else {
+			step, risk, err = s.apiPlanStep(r, spec, req.Params, nil)
+		}
+		if err != nil {
+			return a, bad("%s", err)
+		}
+		step.HostIDs = targets
+		steps = []store.PlanStep{step}
+	}
+	a.steps, a.cis, a.objects, a.targets, a.names, a.risk = steps, cis, objects, targets, names, risk
+	return a, nil
 }
 
 // stackFilesParams are the params of a compose.deploy or compose.edit
@@ -427,7 +519,7 @@ type manifestParams struct {
 }
 
 // apiManifest reads a k8s.deploy or k8s.edit request.
-func apiManifest(spec action.Spec, req changeRequest) (manifestInput, error) {
+func apiManifest(spec action.Spec, req actionRequest) (manifestInput, error) {
 	var p manifestParams
 	if len(req.Params) > 0 {
 		if err := strictUnmarshal(req.Params, &p); err != nil {
@@ -448,7 +540,7 @@ func apiManifest(spec action.Spec, req changeRequest) (manifestInput, error) {
 }
 
 // apiStackFiles reads a compose.deploy or compose.edit request.
-func apiStackFiles(spec action.Spec, req changeRequest) (stackFiles, error) {
+func apiStackFiles(spec action.Spec, req actionRequest) (stackFiles, error) {
 	var p stackFilesParams
 	var in stackFiles
 	if len(req.Params) > 0 {

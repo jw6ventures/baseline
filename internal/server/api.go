@@ -87,6 +87,7 @@ func (s *Server) apiRoutes(mux *http.ServeMux) {
 	post("/changes", anyOperator, s.apiChangeCreate)
 	get("/changes/{id}", anyRole, s.apiChange)
 	post("/changes/{id}/submit", anyOperator, s.apiChangeSubmit)
+	post("/changes/{id}/actions", anyOperator, s.apiChangeAddAction)
 	post("/changes/{id}/cancel", anyRole, s.apiChangeCancel)
 	post("/changes/{id}/close", anyRole, s.apiChangeClose)
 	patch("/changes/{id}", anyRole, s.apiChangeEdit)
