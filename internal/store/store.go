@@ -17,6 +17,8 @@ import (
 	jw6_utils "github.com/jw6ventures/jw6-go-utils"
 	"github.com/jw6ventures/jw6-go-utils/database"
 	"github.com/lib/pq"
+
+	"github.com/jw6ventures/baseline/internal/rbac"
 )
 
 // migrationName is a migration file's name, vX.Y.Z.sql.
@@ -71,6 +73,11 @@ type Store struct {
 
 	seriesMu sync.Mutex
 	series   map[string]int64 // metric series IDs by host, kind, name, instance
+
+	sessions        tokenCache[Session]
+	apiTokens       tokenCache[APIToken]
+	bindings        cached[[]rbac.Binding]
+	enrichmentRules cached[[]EnrichmentRule]
 }
 
 // Open connects, creating or migrating the schema, and retries with backoff
@@ -94,7 +101,13 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		})
 		err := mgr.Initialize()
 		if err == nil {
+			// Idle connections match the open cap, so a burst doesn't close
+			// and redial them; recycling bounds what a long-lived
+			// connection holds on to server-side.
 			mgr.DB.SetMaxOpenConns(20)
+			mgr.DB.SetMaxIdleConns(20)
+			mgr.DB.SetConnMaxLifetime(30 * time.Minute)
+			mgr.DB.SetConnMaxIdleTime(5 * time.Minute)
 			return &Store{db: mgr.DB, mgr: mgr}, nil
 		}
 		if opts.Logger != nil {

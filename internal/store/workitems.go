@@ -187,12 +187,16 @@ func (s *Store) ListWorkItems(ctx context.Context, f WorkItemFilter) ([]WorkItem
 	if f.Limit <= 0 {
 		f.Limit = 500
 	}
+	if badID(f.ProjectID, f.TypeID, f.ParentID) || (f.Assignee != "none" && badID(f.Assignee)) {
+		return nil, nil
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+workItemCols+workItemFrom+`
-		WHERE ($1 = '' OR w.project_id::text = $1)
-		  AND ($2 = '' OR w.ticket_type_id::text = $2)
+		WHERE ($1 = '' OR w.project_id = NULLIF($1, '')::uuid)
+		  AND ($2 = '' OR w.ticket_type_id = NULLIF($2, '')::uuid)
 		  AND (CASE WHEN $3 = '' THEN w.status_category <> 'done' WHEN $3 = 'all' THEN true ELSE w.status_category = $3 END)
-		  AND (CASE WHEN $4 = '' THEN true WHEN $4 = 'none' THEN w.assignee IS NULL ELSE w.assignee::text = $4 END)
-		  AND ($5 = '' OR w.parent_id::text = $5)
+		  AND (CASE WHEN $4 = '' THEN true WHEN $4 = 'none' THEN w.assignee IS NULL
+		            ELSE w.assignee = NULLIF(NULLIF($4, ''), 'none')::uuid END)
+		  AND ($5 = '' OR w.parent_id = NULLIF($5, '')::uuid)
 		  AND ($6 = '' OR strpos(lower(p.key || '-' || w.number || ' ' || w.title || ' ' || w.description), lower($6)) > 0)
 		ORDER BY w.status_category = 'done', array_position(ARRAY['critical', 'high', 'medium', 'low'], w.priority),
 		         w.updated_at DESC
@@ -278,8 +282,11 @@ func (s *Store) CreateWorkItem(ctx context.Context, actor Actor, reporter string
 			return ErrArchived
 		}
 		var workflowID string
+		if !uuidRe.MatchString(in.TypeID) {
+			return ErrTypeNotOffered
+		}
 		if err := tx.QueryRowContext(ctx, `
-			SELECT workflow_id FROM project_ticket_type WHERE project_id = $1 AND ticket_type_id::text = $2`,
+			SELECT workflow_id FROM project_ticket_type WHERE project_id = $1 AND ticket_type_id = $2`,
 			in.ProjectID, in.TypeID).Scan(&workflowID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrTypeNotOffered
@@ -558,7 +565,7 @@ func (s *Store) UnlinkWorkItemCI(ctx context.Context, actor Actor, itemID, ciID,
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		var name string
 		if err := tx.QueryRowContext(ctx, `
-			WITH d AS (DELETE FROM work_item_ci WHERE work_item_id = $1 AND ci_id::text = $2 AND role = $3 RETURNING ci_id)
+			WITH d AS (DELETE FROM work_item_ci WHERE work_item_id = $1 AND ci_id = $2 AND role = $3 RETURNING ci_id)
 			SELECT ci.name FROM d JOIN ci ON ci.id = d.ci_id`, itemID, ciID, role).Scan(&name); err != nil {
 			return mapErr(err)
 		}
@@ -654,7 +661,7 @@ func (s *Store) UnlinkWorkItemChange(ctx context.Context, actor Actor, itemID, c
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		var number int64
 		if err := tx.QueryRowContext(ctx, `
-			WITH d AS (DELETE FROM work_item_change WHERE work_item_id = $1 AND change_id::text = $2 AND kind = $3 RETURNING change_id)
+			WITH d AS (DELETE FROM work_item_change WHERE work_item_id = $1 AND change_id = $2 AND kind = $3 RETURNING change_id)
 			SELECT c.number FROM d JOIN change c ON c.id = d.change_id`, itemID, changeID, kind).Scan(&number); err != nil {
 			return mapErr(err)
 		}
@@ -735,7 +742,7 @@ func (s *Store) LinkWorkItems(ctx context.Context, actor Actor, from, to, kind s
 
 func (s *Store) UnlinkWorkItems(ctx context.Context, actor Actor, from, to, kind string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM work_item_link WHERE from_id::text = $1 AND to_id::text = $2 AND kind = $3`,
+		res, err := tx.ExecContext(ctx, `DELETE FROM work_item_link WHERE from_id = $1 AND to_id = $2 AND kind = $3`,
 			from, to, kind)
 		if err != nil {
 			return mapErr(err)

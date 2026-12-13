@@ -171,7 +171,7 @@ func projectK8s(ctx context.Context, tx *sql.Tx, hostID string, payload []byte) 
 	if _, err := tx.ExecContext(ctx, `
 		WITH gone AS (
 		    UPDATE k8s_object SET present = false
-		    WHERE cluster_ci = $1 AND present AND NOT ci_id::text = ANY($2) RETURNING ci_id)
+		    WHERE cluster_ci = $1 AND present AND NOT ci_id = ANY($2::uuid[]) RETURNING ci_id)
 		UPDATE ci SET last_seen = now() FROM gone WHERE ci.id = gone.ci_id`,
 		clusterCI, pq.Array(present)); err != nil {
 		return err
@@ -222,7 +222,7 @@ func scanCluster(row interface{ Scan(...any) error }) (Cluster, error) {
 // ListClusters returns the clusters the given agents report.
 func (s *Store) ListClusters(ctx context.Context, hostIDs []string) ([]Cluster, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+clusterCols+clusterFrom+`
-		WHERE k.host::text = ANY($1) ORDER BY lower(k.name)`, pq.Array(nonNil(hostIDs)))
+		WHERE k.host = ANY($1::uuid[]) ORDER BY lower(k.name)`, pq.Array(nonNil(hostIDs)))
 	if err != nil {
 		return nil, err
 	}

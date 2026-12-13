@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/lib/pq"
@@ -62,21 +63,26 @@ func enrichmentRuleParams(in EnrichmentRuleInput) (string, string, error) {
 }
 
 // ListEnrichmentRules lists rules in evaluation order: position, then name.
+// The runner reads them on every host's inventory change, so they are
+// cached; saving or deleting a rule invalidates them. Callers must not
+// modify the result.
 func (s *Store) ListEnrichmentRules(ctx context.Context) ([]EnrichmentRule, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+enrichmentRuleCols+`ORDER BY position, name`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []EnrichmentRule
-	for rows.Next() {
-		r, err := scanEnrichmentRule(rows)
+	return s.enrichmentRules.load(func() ([]EnrichmentRule, error) {
+		rows, err := s.db.QueryContext(ctx, `SELECT `+enrichmentRuleCols+`ORDER BY position, name`)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+		defer rows.Close()
+		var out []EnrichmentRule
+		for rows.Next() {
+			r, err := scanEnrichmentRule(rows)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, r)
+		}
+		return out, rows.Err()
+	})
 }
 
 // GetEnrichmentRule returns one rule, or ErrNotFound.
@@ -94,6 +100,7 @@ func (s *Store) SaveEnrichmentRule(ctx context.Context, actor Actor, in Enrichme
 		return "", err
 	}
 	id := in.ID
+	defer s.enrichmentRules.invalidate()
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		ev := "enrichment_rule.create"
 		if id == "" {
@@ -145,6 +152,7 @@ func (s *Store) SaveEnrichmentRule(ctx context.Context, actor Actor, in Enrichme
 // callers re-run the rules afterwards. It does guarantee no provenance names
 // a deleted rule even if that re-run fails.
 func (s *Store) DeleteEnrichmentRule(ctx context.Context, actor Actor, id string) error {
+	defer s.enrichmentRules.invalidate()
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		var rid, name string
 		if err := tx.QueryRowContext(ctx, `DELETE FROM enrichment_rule WHERE id = $1 RETURNING id::text, name`, id).
@@ -241,25 +249,31 @@ func (s *Store) ApplyDerived(ctx context.Context, actor Actor, derives []CIDeriv
 	batch := make([]row, 0, len(derives))
 	for i := len(derives) - 1; i >= 0; i-- {
 		d := derives[i]
+		// Only a canonical (lowercase) uuid names a CI. Anything else matches
+		// none, and leaving it out keeps it from failing the batch's uuid cast.
+		if !uuidRe.MatchString(d.CIID) || strings.ToLower(d.CIID) != d.CIID {
+			continue
+		}
 		if _, dup := byID[d.CIID]; dup {
 			continue
 		}
 		byID[d.CIID] = d
 		batch = append(batch, row{d.CIID, nonNil(d.Tags), nonNilAny(d.Attrs), d.Owner, nonNilSlice(d.Rules)})
 	}
+	if len(batch) == 0 {
+		return nil
+	}
 	raw, err := json.Marshal(batch)
 	if err != nil {
 		return err
 	}
-	// The id is compared as text: a malformed id matches no CI instead of
-	// raising 22P02 and failing the whole batch.
 	const derived = `WITH d AS (
 		SELECT d.id, ARRAY(SELECT t FROM jsonb_array_elements_text(d.tags) WITH ORDINALITY x(t, n) ORDER BY n) AS tags,
 		       d.attrs, d.owner, d.prov
-		FROM jsonb_to_recordset($1::jsonb) AS d(id text, tags jsonb, attrs jsonb, owner text, prov jsonb)) `
+		FROM jsonb_to_recordset($1::jsonb) AS d(id uuid, tags jsonb, attrs jsonb, owner text, prov jsonb)) `
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, derived+`
-			SELECT ci.id::text FROM ci JOIN d ON ci.id::text = d.id
+			SELECT ci.id::text FROM ci JOIN d ON ci.id = d.id
 			WHERE (ci.tags_derived, ci.attrs_derived, ci.owner_derived, ci.enriched_by)
 			      IS DISTINCT FROM (d.tags, d.attrs, d.owner, d.prov)
 			ORDER BY ci.id FOR UPDATE OF ci`, string(raw))
@@ -286,7 +300,7 @@ func (s *Store) ApplyDerived(ctx context.Context, actor Actor, derives []CIDeriv
 		if _, err := tx.ExecContext(ctx, derived+`
 			UPDATE ci SET tags_derived = d.tags, attrs_derived = d.attrs, owner_derived = d.owner,
 			              enriched_by = d.prov, updated_at = now()
-			FROM d WHERE ci.id::text = d.id AND ci.id::text = ANY($2)`, string(raw), pq.Array(changed)); err != nil {
+			FROM d WHERE ci.id = d.id AND ci.id = ANY($2::uuid[])`, string(raw), pq.Array(changed)); err != nil {
 			return mapErr(err)
 		}
 		for _, id := range changed {

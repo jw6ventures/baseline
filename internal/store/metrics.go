@@ -57,6 +57,9 @@ func (s *Store) IngestMetrics(ctx context.Context, hostID string, ts time.Time, 
 			ON CONFLICT DO NOTHING`, ts, pq.Array(ids), pq.Array(vals)); err != nil {
 			return err
 		}
+		// Late samples always write the row, even when redo_from already
+		// reaches their bucket: the row lock makes them wait for a rollup in
+		// progress, which would otherwise clear redo_from without them.
 		_, err := tx.ExecContext(ctx, `
 			UPDATE metric_rollup SET redo_from = LEAST(COALESCE(redo_from, $1), $1)
 			WHERE done_until > $2`, ts.Truncate(RollupStep), ts)

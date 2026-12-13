@@ -125,14 +125,21 @@ func (s *Store) ListPatchGroups(ctx context.Context) ([]PatchGroup, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	// Each group's latest cycle, in one query off patch_cycle_group_idx.
+	last, err := s.queryCycles(ctx, `WHERE p.id IN (SELECT l.id FROM patch_group pg CROSS JOIN LATERAL (
+		SELECT x.id FROM patch_cycle x WHERE x.patch_group_id = pg.id ORDER BY x.started_at DESC LIMIT 1) l)`)
+	if err != nil {
+		return nil, err
+	}
+	byGroup := make(map[string]*PatchCycle, len(last))
+	for i := range last {
+		byGroup[last[i].GroupID] = &last[i]
+	}
 	for i := range out {
-		cs, err := s.ListPatchCycles(ctx, out[i].ID, 1)
-		if err != nil {
-			return nil, err
-		}
-		if len(cs) > 0 {
-			out[i].Last = &cs[0]
-		}
+		out[i].Last = byGroup[out[i].ID]
 	}
 	return out, nil
 }

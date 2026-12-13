@@ -145,6 +145,43 @@ func TestSessionSlidesButNotPastAbsolute(t *testing.T) {
 	}
 }
 
+// A cached session still ends at its absolute expiry.
+func TestCachedSessionExpires(t *testing.T) {
+	s := newTestStore(t)
+	u, _ := s.UpsertUser(ctx, "sub-1", "", "")
+	tok, err := s.CreateSession(ctx, store.NewSession{UserID: u.ID, IdleTimeout: time.Hour, MaxLifetime: 500 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LookupSession(ctx, tok, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if _, err := s.LookupSession(ctx, tok, time.Hour); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("session past its absolute expiry: %v", err)
+	}
+}
+
+// Revoking a token ends it at once, though its lookup was cached.
+func TestRevokedAPITokenEndsAtOnce(t *testing.T) {
+	s := newTestStore(t)
+	u, _ := s.UpsertUser(ctx, "sub-1", "", "")
+	actor := store.UserActor(u.ID, "10.0.0.1")
+	tok, secret, err := s.NewAPIToken(ctx, actor, u.ID, "ci", []rbac.Role{rbac.Viewer}, nil, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LookupAPIToken(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeAPIToken(ctx, actor, u.ID, tok.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LookupAPIToken(ctx, secret); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("revoked token still works: %v", err)
+	}
+}
+
 func TestRoleBindingsAndHostGroups(t *testing.T) {
 	s := newTestStore(t)
 	actor := store.UserActor("00000000-0000-0000-0000-000000000001", "10.0.0.1")
@@ -155,6 +192,10 @@ func TestRoleBindingsAndHostGroups(t *testing.T) {
 	}
 	if _, err := s.CreateHostGroup(ctx, actor, "media", ""); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("duplicate group: %v", err)
+	}
+	// Bindings are cached from here on; each write below must show at once.
+	if bs, err := s.RBACBindings(ctx); err != nil || len(bs) != 0 {
+		t.Fatalf("bindings before any = %v, %v", bs, err)
 	}
 
 	if _, err := s.CreateRoleBinding(ctx, actor, store.RoleBinding{IdPGroup: "lab-viewers", Role: rbac.Viewer}); err != nil {
@@ -191,8 +232,14 @@ func TestRoleBindingsAndHostGroups(t *testing.T) {
 	if bs, _ := s.ListRoleBindings(ctx); len(bs) != 2 {
 		t.Fatalf("after group delete: %d bindings", len(bs))
 	}
+	if bs, _ := s.RBACBindings(ctx); len(bs) != 2 {
+		t.Fatalf("after group delete: %d RBAC bindings", len(bs))
+	}
 	if err := s.DeleteRoleBinding(ctx, actor, admin.ID); err != nil {
 		t.Fatal(err)
+	}
+	if bs, _ := s.RBACBindings(ctx); len(bs) != 1 {
+		t.Fatalf("after binding delete: %d RBAC bindings", len(bs))
 	}
 	if err := s.DeleteRoleBinding(ctx, actor, admin.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("second delete: %v", err)

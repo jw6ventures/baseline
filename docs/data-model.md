@@ -96,6 +96,8 @@ On ingest, the server diffs the new section against the current rows and writes 
 
 If a job under a change record caused the diff (the agent sends the `job_id` with the post-job inventory), the entry is tagged with that `change_id`. Diffs with no change behind them are **unplanned changes**. The UI highlights them, and they can be routed to an alert. This is drift detection at the package, service, port, container and hardware level.
 
+**Retention** (schema v0.37.0): history entries are kept one year. Older ones are deleted hourly, in batches, except a hardware entry whose alert is still open: an unacknowledged hardware alert holds only while its entry exists.
+
 ## 4. Jobs, changes and the schedule
 
 See [change-management.md](change-management.md) for the behaviour.
@@ -142,12 +144,14 @@ job(id, change_id, seq, host, action, params jsonb, script_id NULL, script_versi
     state [queued|dispatched|running|succeeded|failed|cancelled|timed_out|rejected|rolled_back],
     awaiting_reboot, queued_at, dispatched_at, started_at, finished_at, exit_code, result jsonb, error,
     output_bytes, requested_by)
-job_output(id bigserial, job_id, seq, stream [stdout|stderr|info], at, chunk text)  -- 5 MB per job; (job_id, seq) unique
+job_output(id bigserial, job_id, seq, stream [stdout|stderr|info], at, chunk text)  -- 5 MB per job; (job_id, seq) unique; kept 6 months after the job ends
 ```
 
 **Implemented in M4** (schema v0.5.0): every job belongs to a change (M4 creates minimal Normal ones), and `ci_history.change_id` now references `change`. A history entry is tagged with a change when the agent sends the section for a job (`InventorySection.job_id`), or, without that, when a job whose action can change the section is running on the host or rebooted it in the last 10 minutes; a host's first inventory is never attributed. `job.state` `rejected` means the host's local policy refused the job. `job_output.seq` is the agent's chunk number (0 for notes from the server), so resent chunks are dropped; live readers follow `id`.
 
 **Implemented in M5** (schema v0.6.0): change models, windows and freezes, patch groups and cycles, and the change columns for scheduling and review, as above. The planned `action_template` table became `change_model` itself: a model holds its action and parameters, and patch groups and stacks point at a model. A window's scope holds host-group IDs without a foreign key; groups deleted later drop out of it, and a window left with none applies to nobody. A host group used by a patch group can't be deleted.
+
+**Retention** (schema v0.37.0): a job's output is deleted six months after the job ended; the job and its change stay. Checked hourly, in batches.
 
 ## 5. Metrics
 

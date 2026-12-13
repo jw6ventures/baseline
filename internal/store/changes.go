@@ -279,12 +279,15 @@ func (s *Store) ListChanges(ctx context.Context, f ChangeFilter) ([]Change, erro
 	if !f.PlannedFrom.IsZero() {
 		from, to = f.PlannedFrom, f.PlannedTo
 	}
+	if badID(f.HostID, f.CIID, f.ModelID) {
+		return nil, nil
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+changeCols+changeFrom+`
 		WHERE (cardinality($1::text[]) = 0 OR c.state = ANY($1))
-		  AND ($2 = '' OR EXISTS (SELECT 1 FROM change_ci cc WHERE cc.change_id = c.id AND cc.ci_id::text = $2))
-		  AND ($4 = '' OR EXISTS (SELECT 1 FROM change_ci cc WHERE cc.change_id = c.id AND cc.ci_id::text = $4))
+		  AND ($2 = '' OR EXISTS (SELECT 1 FROM change_ci cc WHERE cc.change_id = c.id AND cc.ci_id = NULLIF($2, '')::uuid))
+		  AND ($4 = '' OR EXISTS (SELECT 1 FROM change_ci cc WHERE cc.change_id = c.id AND cc.ci_id = NULLIF($4, '')::uuid))
 		  AND ($5::timestamptz IS NULL OR (COALESCE(c.actual_start, c.planned_start) >= $5 AND COALESCE(c.actual_start, c.planned_start) < $6))
-		  AND ($7 = '' OR c.model_id::text = $7)
+		  AND ($7 = '' OR c.model_id = NULLIF($7, '')::uuid)
 		ORDER BY c.number DESC LIMIT $3`, pq.Array(nonNil(f.States)), f.HostID, f.Limit, f.CIID, from, to, f.ModelID)
 	if err != nil {
 		return nil, err
@@ -585,7 +588,7 @@ func (s *Store) SubmitChange(ctx context.Context, actor Actor, id string) error 
 		var number int64
 		err := tx.QueryRowContext(ctx, `
 			UPDATE change SET state = 'submitted', submitted_at = now(), updated_at = now()
-			WHERE id = $1 AND state = 'draft' AND requested_by::text = $2 RETURNING number`, id, actor.userID().String).
+			WHERE id = $1 AND state = 'draft' AND requested_by = $2 RETURNING number`, id, actor.userID()).
 			Scan(&number)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrState
@@ -891,7 +894,7 @@ func (s *Store) ChangeCounts(ctx context.Context, hostIDs []string) (ChangeCount
 		       count(*) FILTER (WHERE state = 'in_progress'), count(*) FILTER (WHERE state IN ('review', 'failed', 'rolled_back'))
 		FROM change c WHERE NOT EXISTS (
 		    SELECT 1 FROM change_ci cc JOIN host h ON h.ci_id = cc.ci_id
-		    WHERE cc.change_id = c.id AND NOT cc.ci_id::text = ANY($1))`,
+		    WHERE cc.change_id = c.id AND NOT cc.ci_id = ANY($1::uuid[]))`,
 		pq.Array(nonNil(hostIDs))).Scan(&c.AwaitingApproval, &c.Scheduled, &c.InProgress, &c.AwaitingReview)
 	return c, err
 }

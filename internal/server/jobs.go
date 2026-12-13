@@ -159,6 +159,11 @@ func (s *Server) jobEvents(w http.ResponseWriter, r *http.Request) {
 		watch = ch
 	}
 	state := r.URL.Query().Get("state")
+	// Output wakes the stream every few hundred milliseconds; the state is
+	// read at most once a second, and a skipped read is made up a second
+	// after the last one, so the end of the job is still seen promptly.
+	var checked time.Time
+	final := false
 	for {
 		chunks, err := s.store.JobOutput(ctx, j.ID, last, 500)
 		if err != nil {
@@ -169,14 +174,20 @@ func (s *Server) jobEvents(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "id: %d\nevent: output\ndata: %s\n\n", c.ID, b)
 			last = c.ID
 		}
-		cur, err := s.store.GetJob(ctx, j.ID)
-		if err != nil {
-			return
-		}
-		if cur.State != state {
-			state = cur.State
-			b, _ := json.Marshal(map[string]any{"state": cur.State, "final": cur.Final(), "reboot": cur.AwaitingReboot})
-			fmt.Fprintf(w, "event: state\ndata: %s\n\n", b)
+		var recheck <-chan time.Time
+		if wait := time.Second - time.Since(checked); wait <= 0 {
+			cur, err := s.store.GetJob(ctx, j.ID)
+			if err != nil {
+				return
+			}
+			checked, final = time.Now(), cur.Final()
+			if cur.State != state {
+				state = cur.State
+				b, _ := json.Marshal(map[string]any{"state": cur.State, "final": final, "reboot": cur.AwaitingReboot})
+				fmt.Fprintf(w, "event: state\ndata: %s\n\n", b)
+			}
+		} else {
+			recheck = time.After(wait)
 		}
 		if err := rc.Flush(); err != nil {
 			return
@@ -184,7 +195,7 @@ func (s *Server) jobEvents(w http.ResponseWriter, r *http.Request) {
 		if len(chunks) == 500 {
 			continue
 		}
-		if cur.Final() {
+		if final {
 			fmt.Fprint(w, "event: done\ndata: {}\n\n")
 			rc.Flush()
 			return
@@ -193,6 +204,7 @@ func (s *Server) jobEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			return
 		case <-watch:
+		case <-recheck:
 		case <-time.After(15 * time.Second):
 			// A comment keeps proxies from closing an idle stream, and
 			// the state is read again in case a notification was missed.

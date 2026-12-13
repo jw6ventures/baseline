@@ -144,7 +144,7 @@ func projectContainers(ctx context.Context, tx *sql.Tx, hostID string, payload [
 	if _, err := tx.ExecContext(ctx, `
 		WITH gone AS (
 		    UPDATE compose_stack SET present = false
-		    WHERE host = $1 AND present AND NOT ci_id::text = ANY($2) RETURNING ci_id)
+		    WHERE host = $1 AND present AND NOT ci_id = ANY($2::uuid[]) RETURNING ci_id)
 		UPDATE ci SET last_seen = now() FROM gone WHERE ci.id = gone.ci_id`,
 		hostID, pq.Array(nonNil(present))); err != nil {
 		return err
@@ -187,7 +187,7 @@ func projectContainers(ctx context.Context, tx *sql.Tx, hostID string, payload [
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE ci SET last_seen = now()
-		WHERE id IN (SELECT ci_id FROM container WHERE host = $1 AND NOT ci_id::text = ANY($2))`,
+		WHERE id IN (SELECT ci_id FROM container WHERE host = $1 AND NOT ci_id = ANY($2::uuid[]))`,
 		hostID, pq.Array(ids)); err != nil {
 		return err
 	}
@@ -373,7 +373,7 @@ func (s *Store) ListContainers(ctx context.Context, hostIDs []string) ([]Contain
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+containerCols+` FROM container c JOIN host h ON h.ci_id = c.host
 		LEFT JOIN container_update u ON u.ci_id = c.ci_id
-		WHERE c.host::text = ANY($1)
+		WHERE c.host = ANY($1::uuid[])
 		ORDER BY lower(h.hostname), c.compose_project, c.name`, pq.Array(nonNil(hostIDs)))
 	if err != nil {
 		return nil, err
@@ -520,7 +520,7 @@ func scanStack(row interface{ Scan(...any) error }) (Stack, error) {
 func (s *Store) ListStacks(ctx context.Context, hostIDs []string) ([]Stack, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+stackCols+stackFrom+`
-		WHERE s.host::text = ANY($1) AND (s.present OR ci.status <> 'retired')
+		WHERE s.host = ANY($1::uuid[]) AND (s.present OR ci.status <> 'retired')
 		ORDER BY NOT s.present, lower(h.hostname), s.project`, pq.Array(nonNil(hostIDs)))
 	if err != nil {
 		return nil, err

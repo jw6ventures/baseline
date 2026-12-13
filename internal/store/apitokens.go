@@ -126,51 +126,79 @@ func (s *Store) ListAPITokens(ctx context.Context, userID string) ([]APIToken, e
 // RevokeAPIToken revokes one of the user's tokens. A token of another
 // user, or one already revoked, is ErrNotFound.
 func (s *Store) RevokeAPIToken(ctx context.Context, actor Actor, userID, id string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	var canonID string
+	err := s.tx(ctx, func(tx *sql.Tx) error {
 		var name string
 		err := tx.QueryRowContext(ctx, `UPDATE api_token SET revoked_at = now()
-			WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING name`, id, userID).Scan(&name)
+			WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING id, name`, id, userID).Scan(&canonID, &name)
 		if err != nil {
 			return mapErr(err)
 		}
 		return appendAudit(ctx, tx, actor, AuditEvent{Action: "api_token.revoke", ObjectType: "api_token", ObjectID: id,
 			Details: map[string]any{"name": name}})
 	})
+	if err == nil {
+		// The canonical id: Postgres accepts other spellings of it in id.
+		s.apiTokens.dropFunc(func(t APIToken) bool { return t.ID == canonID })
+	}
+	return err
 }
 
 // LookupAPIToken returns the live token for a bearer secret, with its
 // user, or ErrNotFound when it is unknown, revoked or expired. Use is
-// recorded at most once a minute.
+// recorded at most once a minute. Lookups are cached like sessions'.
 func (s *Store) LookupAPIToken(ctx context.Context, secret string) (APIToken, error) {
 	if !strings.HasPrefix(secret, apiTokenPrefix) && !strings.HasPrefix(secret, legacyAPITokenPrefix) {
 		return APIToken{}, ErrNotFound
 	}
-	var t APIToken
-	var roles []string
-	err := s.db.QueryRowContext(ctx, `SELECT `+apiTokenCols+`, u.id, u.oidc_sub, u.email, u.name, COALESCE(u.last_login, 'epoch')
-		FROM api_token t JOIN app_user u ON u.id = t.user_id WHERE t.hash = $1`, hashToken(secret)).
-		Scan(&t.ID, &t.UserID, &t.Name, pq.Array(&roles), pq.Array(&t.IdPGroups), &t.CreatedAt, &t.LastUsed,
-			&t.ExpiresAt, &t.Revoked, &t.RevokedAt, &t.User.ID, &t.User.OIDCSub, &t.User.Email, &t.User.Name, &t.User.LastLogin)
-	if err != nil {
-		return APIToken{}, mapErr(err)
-	}
-	for _, r := range roles {
-		t.Roles = append(t.Roles, rbac.Role(r))
-	}
-	for _, at := range []*time.Time{&t.LastUsed, &t.ExpiresAt, &t.RevokedAt} {
-		if at.Unix() == 0 {
-			*at = time.Time{}
+	hash := hashToken(secret)
+	key := string(hash)
+	now := time.Now()
+	t, hit, gen := s.apiTokens.get(key, now)
+	if !hit {
+		var roles []string
+		err := s.db.QueryRowContext(ctx, `SELECT `+apiTokenCols+`, u.id, u.oidc_sub, u.email, u.name, COALESCE(u.last_login, 'epoch')
+			FROM api_token t JOIN app_user u ON u.id = t.user_id WHERE t.hash = $1`, hash).
+			Scan(&t.ID, &t.UserID, &t.Name, pq.Array(&roles), pq.Array(&t.IdPGroups), &t.CreatedAt, &t.LastUsed,
+				&t.ExpiresAt, &t.Revoked, &t.RevokedAt, &t.User.ID, &t.User.OIDCSub, &t.User.Email, &t.User.Name, &t.User.LastLogin)
+		if err != nil {
+			return APIToken{}, mapErr(err)
+		}
+		for _, r := range roles {
+			t.Roles = append(t.Roles, rbac.Role(r))
+		}
+		for _, at := range []*time.Time{&t.LastUsed, &t.ExpiresAt, &t.RevokedAt} {
+			if at.Unix() == 0 {
+				*at = time.Time{}
+			}
 		}
 	}
 	if !t.Usable() {
 		return APIToken{}, ErrNotFound
 	}
-	if time.Since(t.LastUsed) > time.Minute {
-		now := time.Now()
-		if _, err := s.db.ExecContext(ctx, `UPDATE api_token SET last_used = $2 WHERE id = $1`, t.ID, now); err != nil {
+	wrote := false
+	if now.Sub(t.LastUsed) > time.Minute {
+		res, err := s.db.ExecContext(ctx, `UPDATE api_token SET last_used = $2 WHERE id = $1 AND revoked_at IS NULL`, t.ID, now)
+		if err != nil {
 			return APIToken{}, err
 		}
+		// A cached token may have been revoked behind the store's back.
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			s.apiTokens.drop(key)
+			if err != nil {
+				return APIToken{}, err
+			}
+			return APIToken{}, ErrNotFound
+		}
 		t.LastUsed = now
+		wrote = true
+	}
+	switch {
+	case !hit:
+		s.apiTokens.put(key, t, gen, now)
+	case wrote:
+		// As in LookupSession: re-read rather than stretch the TTL.
+		s.apiTokens.drop(key)
 	}
 	return t, nil
 }

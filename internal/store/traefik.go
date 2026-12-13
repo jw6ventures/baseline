@@ -167,7 +167,7 @@ func projectTraefik(ctx context.Context, tx *sql.Tx, hostID string, ctrs []model
 	if _, err := tx.ExecContext(ctx, `
 		WITH gone AS (
 		    UPDATE traefik_hostname SET present = false
-		    WHERE host = $1 AND present AND NOT ci_id::text = ANY($2) RETURNING ci_id)
+		    WHERE host = $1 AND present AND NOT ci_id = ANY($2::uuid[]) RETURNING ci_id)
 		UPDATE ci SET last_seen = now() FROM gone WHERE ci.id = gone.ci_id`,
 		hostID, pq.Array(nonNil(present))); err != nil {
 		return err
@@ -244,9 +244,9 @@ func (s *Store) TraefikNodes(ctx context.Context, hostID string, hostIDs []strin
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+ciCols+` FROM ci JOIN ci_type t ON t.key = ci.type
 		WHERE ci.status = 'active' AND (
-		    ci.id IN (SELECT c.ci_id FROM container c WHERE c.host::text = ANY($2) AND c.host <> $1
+		    ci.id IN (SELECT c.ci_id FROM container c WHERE c.host = ANY($2::uuid[]) AND c.host <> $1
 		              AND c.image_ref ~ '`+traefikImage+`')
-		    OR (ci.type = 'host' AND ci.id::text = ANY($2) AND ci.id <> $1))
+		    OR (ci.type = 'host' AND ci.id = ANY($2::uuid[]) AND ci.id <> $1))
 		ORDER BY ci.type <> 'container', lower(ci.name)`, hostID, pq.Array(nonNil(hostIDs)))
 	if err != nil {
 		return nil, err

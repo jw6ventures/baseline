@@ -40,7 +40,7 @@ const (
 	helloTimeout     = 30 * time.Second
 	heartbeatSeconds = 30
 	metricsSeconds   = 60
-	seenEvery        = 15 * time.Second
+	seenEvery        = 60 * time.Second // last_seen write granularity; offline alerts also need connected = false
 	maxMessageBytes  = 32 << 20
 	releaseChunk     = 256 << 10
 	maxMetrics       = 5000 // per batch
@@ -392,9 +392,13 @@ func (g *Gateway) Connect(stream agentv1.AgentGateway_ConnectServer) error {
 				recvErr <- err
 				return
 			}
+			// Any message, heartbeats included, proves the agent is alive;
+			// last_seen is written at most once per seenEvery.
 			if time.Since(lastSeen) > seenEvery {
 				lastSeen = time.Now()
-				g.st.AgentSeen(ctx, host.HostID)
+				if err := g.st.AgentSeen(ctx, host.HostID); err != nil {
+					g.logf(jw6_utils.Warn, "Recording agent seen for %s: %v", id.GetHostname(), err)
+				}
 			}
 			if err := g.handle(ctx, sess, msg); err != nil {
 				recvErr <- err
@@ -425,7 +429,7 @@ func (g *Gateway) Connect(stream agentv1.AgentGateway_ConnectServer) error {
 func (g *Gateway) handle(ctx context.Context, sess *session, msg *agentv1.AgentMessage) error {
 	switch m := msg.GetMsg().(type) {
 	case *agentv1.AgentMessage_Heartbeat:
-		return g.st.AgentSeen(ctx, sess.hostID)
+		return nil // last_seen is handled by the receive loop
 	case *agentv1.AgentMessage_Inventory:
 		return g.ingest(ctx, sess, m.Inventory)
 	case *agentv1.AgentMessage_CertRenew:

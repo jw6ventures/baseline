@@ -146,8 +146,11 @@ func (s *Store) ListJobs(ctx context.Context, f JobFilter) ([]Job, error) {
 	if f.Limit <= 0 {
 		f.Limit = 200
 	}
+	if badID(f.ChangeID, f.HostID) {
+		return nil, nil
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+jobCols+jobFrom+`
-		WHERE ($1 = '' OR j.change_id::text = $1) AND ($2 = '' OR j.host::text = $2)
+		WHERE ($1 = '' OR j.change_id = NULLIF($1, '')::uuid) AND ($2 = '' OR j.host = NULLIF($2, '')::uuid)
 		  AND (cardinality($3::text[]) = 0 OR j.state = ANY($3))
 		ORDER BY c.number DESC, j.seq LIMIT $4`, f.ChangeID, f.HostID, pq.Array(nonNil(f.States)), f.Limit)
 	if err != nil {
@@ -288,9 +291,12 @@ func (s *Store) OpenJobs(ctx context.Context, hostID string) ([]Job, error) {
 
 // JobStarted records that the agent began a job.
 func (s *Store) JobStarted(ctx context.Context, hostID, jobID string) (bool, error) {
+	if !uuidRe.MatchString(jobID) { // names no job; Postgres would reject it
+		return false, nil
+	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE job SET state = 'running', started_at = COALESCE(started_at, now())
-		WHERE id::text = $1 AND host = $2 AND state IN ('queued', 'dispatched')`, jobID, hostID)
+		WHERE id = $1 AND host = $2 AND state IN ('queued', 'dispatched')`, jobID, hostID)
 	if err != nil {
 		return false, err
 	}
@@ -307,7 +313,7 @@ func (s *Store) AppendJobOutput(ctx context.Context, hostID, jobID string, seq i
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		var size int
 		if err := tx.QueryRowContext(ctx,
-			`SELECT output_bytes FROM job WHERE id::text = $1 AND host = $2 FOR UPDATE`, jobID, hostID).Scan(&size); err != nil {
+			`SELECT output_bytes FROM job WHERE id = $1 AND host = $2 FOR UPDATE`, jobID, hostID).Scan(&size); err != nil {
 			return mapErr(err)
 		}
 		if size > MaxJobOutput {
@@ -358,7 +364,7 @@ type JobResult struct {
 func (s *Store) FinishJob(ctx context.Context, actor Actor, hostID, jobID string, r JobResult) (ok bool, err error) {
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		var changeID string
-		if err := tx.QueryRowContext(ctx, `SELECT change_id FROM job WHERE id::text = $1 AND host = $2`, jobID, hostID).
+		if err := tx.QueryRowContext(ctx, `SELECT change_id FROM job WHERE id = $1 AND host = $2`, jobID, hostID).
 			Scan(&changeID); err != nil {
 			return mapErr(err)
 		}
@@ -389,7 +395,7 @@ func finishJob(ctx context.Context, tx *sql.Tx, actor Actor, jobID string, r Job
 		_, err := tx.ExecContext(ctx, `
 			UPDATE job SET state = 'running', awaiting_reboot = true, started_at = COALESCE(started_at, now()),
 			       result = COALESCE($2, result), exit_code = $3
-			WHERE id::text = $1 AND state IN ('queued', 'dispatched', 'running')`, jobID, result, exit)
+			WHERE id = $1 AND state IN ('queued', 'dispatched', 'running')`, jobID, result, exit)
 		return false, err
 	}
 	switch r.State {
@@ -405,7 +411,7 @@ func finishJob(ctx context.Context, tx *sql.Tx, actor Actor, jobID string, r Job
 		UPDATE job j SET state = $2, exit_code = $3, result = COALESCE($4, j.result), error = $5,
 		       started_at = COALESCE(j.started_at, now()), finished_at = now()
 		FROM change c, host h
-		WHERE j.id::text = $1 AND c.id = j.change_id AND h.ci_id = j.host AND j.state IN ('queued', 'dispatched', 'running')
+		WHERE j.id = $1 AND c.id = j.change_id AND h.ci_id = j.host AND j.state IN ('queued', 'dispatched', 'running')
 		RETURNING j.change_id, c.number, j.host, h.hostname, j.action, c.stop_on_failure, c.state, j.update_group, j.update_order, j.stage`,
 		jobID, r.State, exit, result, errMsg).Scan(&changeID, &number, &hostID, &hostname, &act, &stop, &stopped, &group, &order, &stage)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -591,7 +597,10 @@ func jobChange(ctx context.Context, tx *sql.Tx, hostID, jobID, section string) (
 	var id sql.NullString
 	var err error
 	if jobID != "" {
-		err = tx.QueryRowContext(ctx, `SELECT change_id FROM job WHERE id::text = $1 AND host = $2`, jobID, hostID).Scan(&id)
+		if !uuidRe.MatchString(jobID) { // names no job; Postgres would reject it
+			return sql.NullString{}, nil
+		}
+		err = tx.QueryRowContext(ctx, `SELECT change_id FROM job WHERE id = $1 AND host = $2`, jobID, hostID).Scan(&id)
 	} else {
 		err = tx.QueryRowContext(ctx, `
 			SELECT change_id FROM job WHERE host = $1 AND action = ANY($2)

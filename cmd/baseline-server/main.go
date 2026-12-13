@@ -135,6 +135,7 @@ func serve(ctx context.Context, cfg config.Config, log *jw6_utils.Utils) error {
 		return fmt.Errorf("metric partitions: %w", err)
 	}
 	go maintainMetrics(ctx, st, log)
+	go maintainRetention(ctx, st, log)
 
 	// Enrichment rules are re-evaluated on a schedule, and whenever a host's
 	// containers or VMs change (the gateway nudges the runner for that host).
@@ -274,6 +275,23 @@ func maintainMetrics(ctx context.Context, st *store.Store, log *jw6_utils.Utils)
 		}
 		if err != nil && ctx.Err() == nil {
 			log.Log("Main", "metrics", jw6_utils.Error, err.Error())
+		}
+	}
+}
+
+// maintainRetention deletes change history and job output past retention
+// every hour, until ctx ends.
+func maintainRetention(ctx context.Context, st *store.Store, log *jw6_utils.Utils) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			if _, err := st.PurgeHistory(ctx, now); err != nil && ctx.Err() == nil {
+				log.Log("Main", "retention", jw6_utils.Error, err.Error())
+			}
 		}
 	}
 }

@@ -221,6 +221,22 @@ func TestAdvanceWindowsAndFreezes(t *testing.T) {
 	}
 }
 
+// A global freeze holds the jobs of a change already in progress, on a
+// host in no group, when nothing else waits.
+func TestGlobalFreezeHoldsRunningChange(t *testing.T) {
+	e := newEnv(t)
+	lab := e.host("lab1", "rocky", "9.6")
+	c := e.change(store.NewChange{}, lab.HostID)
+	if g := e.advance(); len(g.Frozen) != 0 || e.get(c.ID).State != store.ChangeInProgress {
+		t.Fatalf("before the freeze: %v %s", g.Frozen, e.get(c.ID).State)
+	}
+	e.window("all hands", store.WindowKindFreeze, fmt.Sprintf("%d %d * * *", e.now.UTC().Minute(), e.now.UTC().Hour()),
+		2*time.Hour)
+	if g := e.advance(); g.Frozen[lab.HostID] != "all hands" {
+		t.Fatalf("gate: %v", g.Frozen)
+	}
+}
+
 func TestEmergencyAndStandardLifecycle(t *testing.T) {
 	e := newEnv(t)
 	web := e.host("web1", "rocky", "9.6")

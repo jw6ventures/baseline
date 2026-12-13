@@ -308,15 +308,17 @@ func (s *Store) UpdateProject(ctx context.Context, actor Actor, id string, in Pr
 			WHERE id = $1`, id, in.Name, in.Kind, in.Description, in.HostGroupID, in.Archived); err != nil {
 			return mapErr(err)
 		}
-		// Types the project keeps keep their field groups and layouts.
+		// Types the project keeps keep their field groups and layouts. A
+		// malformed type ID keeps nothing; setProjectTypes refuses it below.
+		keep := slices.DeleteFunc(slices.Clone(in.TypeIDs), func(t string) bool { return !uuidRe.MatchString(t) })
 		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM project_ticket_type WHERE project_id = $1 AND NOT ticket_type_id::text = ANY($2::text[])`,
-			id, pq.Array(in.TypeIDs)); err != nil {
+			DELETE FROM project_ticket_type WHERE project_id = $1 AND NOT ticket_type_id = ANY($2::uuid[])`,
+			id, pq.Array(keep)); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM form_layout WHERE project_id = $1 AND NOT ticket_type_id::text = ANY($2::text[])`,
-			id, pq.Array(in.TypeIDs)); err != nil {
+			DELETE FROM form_layout WHERE project_id = $1 AND NOT ticket_type_id = ANY($2::uuid[])`,
+			id, pq.Array(keep)); err != nil {
 			return err
 		}
 		after, err := setProjectTypes(ctx, tx, id, in)
@@ -331,7 +333,7 @@ func (s *Store) UpdateProject(ctx context.Context, actor Actor, id string, in Pr
 			return err
 		}
 		var newGroup string
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT name FROM host_group WHERE id::text = $1), '')`,
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT name FROM host_group WHERE id = NULLIF($1, '')::uuid), '')`,
 			in.HostGroupID).Scan(&newGroup); err != nil {
 			return err
 		}
@@ -382,7 +384,7 @@ func setProjectTypes(ctx context.Context, tx *sql.Tx, projectID string, in Proje
 		if err := tx.QueryRowContext(ctx, `
 			SELECT t.key, f.name, EXISTS (SELECT 1 FROM workflow_version v WHERE v.workflow_id = f.id AND v.state = 'published')
 			FROM ticket_type t, workflow f
-			WHERE t.id = $1 AND CASE WHEN $2 = '' THEN f.is_default ELSE f.id::text = $2 END`, t, in.Workflows[t]).
+			WHERE t.id = $1 AND CASE WHEN $2 = '' THEN f.is_default ELSE f.id = NULLIF($2, '')::uuid END`, t, in.Workflows[t]).
 			Scan(&key, &workflow, &published); err != nil {
 			return nil, mapErr(err)
 		}

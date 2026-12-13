@@ -124,7 +124,7 @@ func projectVMs(ctx context.Context, tx *sql.Tx, hostID string, payload []byte) 
 	if _, err := tx.ExecContext(ctx, `
 		WITH gone AS (
 		    UPDATE vm_guest SET present = false
-		    WHERE host = $1 AND present AND NOT ci_id::text = ANY($2) RETURNING ci_id)
+		    WHERE host = $1 AND present AND NOT ci_id = ANY($2::uuid[]) RETURNING ci_id)
 		UPDATE ci SET last_seen = now() FROM gone WHERE ci.id = gone.ci_id`,
 		hostID, pq.Array(nonNil(present))); err != nil {
 		return err
@@ -224,7 +224,7 @@ func scanGuest(row interface{ Scan(...any) error }) (Guest, error) {
 // first. Retired guests (their hypervisor was revoked) are left out.
 func (s *Store) ListGuests(ctx context.Context, hostIDs []string) ([]Guest, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+guestCols+guestFrom+`
-		WHERE g.host::text = ANY($1) AND ci.status <> 'retired'
+		WHERE g.host = ANY($1::uuid[]) AND ci.status <> 'retired'
 		ORDER BY NOT g.present, lower(g.name), lower(h.hostname)`, pq.Array(nonNil(hostIDs)))
 	if err != nil {
 		return nil, err

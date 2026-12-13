@@ -107,24 +107,24 @@ func Compile(w store.MaintenanceWindow) (Window, error) {
 // Calendar is every window and freeze, and the hosts' groups, as one
 // scheduling pass sees them.
 type Calendar struct {
-	Windows map[string]Window // by ID, windows and freezes
-	Freezes []Window          // active ones
-	Groups  map[string][]string
-	Hosts   map[string]store.Host
+	Windows map[string]Window   // by ID, windows and freezes
+	Freezes []Window            // active ones
+	Groups  map[string][]string // every host's group IDs, by host ID
 }
 
-// LoadCalendar reads windows, freezes and hosts. Windows whose schedule
-// can't be read are left out (they were checked when saved).
+// LoadCalendar reads windows, freezes and the hosts' groups (not the hosts
+// themselves: the dispatcher reads it on its passes). Windows whose
+// schedule can't be read are left out (they were checked when saved).
 func (m *Manager) LoadCalendar(ctx context.Context) (*Calendar, error) {
 	ws, err := m.St.ListWindows(ctx)
 	if err != nil {
 		return nil, err
 	}
-	hosts, err := m.St.ListHosts(ctx)
+	groups, err := m.St.HostGroups(ctx)
 	if err != nil {
 		return nil, err
 	}
-	c := &Calendar{Windows: map[string]Window{}, Groups: map[string][]string{}, Hosts: map[string]store.Host{}}
+	c := &Calendar{Windows: map[string]Window{}, Groups: groups}
 	for _, w := range ws {
 		cw, err := Compile(w)
 		if err != nil {
@@ -135,10 +135,6 @@ func (m *Manager) LoadCalendar(ctx context.Context) (*Calendar, error) {
 		if w.Kind == store.WindowKindFreeze && w.Active {
 			c.Freezes = append(c.Freezes, cw)
 		}
-	}
-	for _, h := range hosts {
-		c.Groups[h.ID] = h.GroupIDs
-		c.Hosts[h.ID] = h
 	}
 	return c, nil
 }
@@ -160,7 +156,10 @@ func (c *Calendar) FreezeAt(t time.Time, hostIDs []string) (Window, scheduler.Op
 // FrozenHosts maps the hosts a freeze covers right now to its name.
 func (c *Calendar) FrozenHosts(t time.Time) map[string]string {
 	out := map[string]string{}
-	for id := range c.Hosts {
+	if len(c.Freezes) == 0 {
+		return out
+	}
+	for id := range c.Groups {
 		if f, _, ok := c.FreezeAt(t, []string{id}); ok {
 			out[id] = f.Name
 		}
@@ -246,27 +245,30 @@ func (c *Calendar) Plan(ch store.Change, t time.Time) (start, end time.Time, not
 // Gate is what the dispatcher must respect on a pass.
 type Gate struct {
 	// Frozen maps hosts under a freeze now to the freeze's name: only
-	// Emergency changes' jobs start on them.
+	// Emergency changes' jobs start on them. It is empty when no change is
+	// in progress, as only their jobs are dispatched.
 	Frozen map[string]string
 }
 
 // Advance starts approved and scheduled changes whose time has come,
 // schedules the others, and handles changes whose window closed. The
-// dispatcher calls it before each pass.
+// dispatcher calls it before each pass. It reads the calendar only when a
+// change is due or in progress, so an idle pass only lists changes.
 func (m *Manager) Advance(ctx context.Context) (Gate, error) {
 	now := m.now()
-	cal, err := m.LoadCalendar(ctx)
+	waiting, err := m.St.ListChanges(ctx, store.ChangeFilter{States: []string{store.ChangeApproved, store.ChangeScheduled}, Limit: 1000})
 	if err != nil {
 		return Gate{}, err
 	}
-	gate := Gate{Frozen: cal.FrozenHosts(now)}
-	waiting, err := m.St.ListChanges(ctx, store.ChangeFilter{States: []string{store.ChangeApproved, store.ChangeScheduled}, Limit: 1000})
-	if err != nil {
-		return gate, err
-	}
+	var cal *Calendar
 	for _, ch := range waiting {
 		if ch.State == store.ChangeScheduled && ch.PlannedStart.After(now) {
 			continue
+		}
+		if cal == nil {
+			if cal, err = m.LoadCalendar(ctx); err != nil {
+				return Gate{}, err
+			}
 		}
 		start, end, note, err := cal.Plan(ch, now)
 		switch {
@@ -287,10 +289,18 @@ func (m *Manager) Advance(ctx context.Context) (Gate, error) {
 		}
 	}
 
+	// Changes reach in progress only above, and only their jobs are
+	// dispatched: with none running, the gate holds nothing.
 	running, err := m.St.ListChanges(ctx, store.ChangeFilter{States: []string{store.ChangeInProgress}, Limit: 1000})
-	if err != nil {
-		return gate, err
+	if err != nil || len(running) == 0 {
+		return Gate{}, err
 	}
+	if cal == nil {
+		if cal, err = m.LoadCalendar(ctx); err != nil {
+			return Gate{}, err
+		}
+	}
+	gate := Gate{Frozen: cal.FrozenHosts(now)}
 	for _, ch := range running {
 		if ch.WindowEndsAt.IsZero() || ch.WindowEndsAt.After(now) {
 			continue
@@ -334,7 +344,11 @@ func (m *Manager) CheckStart(ctx context.Context, ch store.Change, t time.Time) 
 		}
 		for _, h := range ch.HostIDs {
 			if !w.Covers(cal.Groups[h]) {
-				return fmt.Errorf("maintenance window %s doesn't cover %s", w.Name, cal.Hosts[h].DisplayName())
+				host, err := m.St.GetHost(ctx, h)
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("maintenance window %s doesn't cover %s", w.Name, host.DisplayName())
 			}
 		}
 		if w.Sched.NextOpening(t).IsZero() {

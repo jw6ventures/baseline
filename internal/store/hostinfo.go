@@ -206,7 +206,7 @@ func (s *Store) ExpiringCerts(ctx context.Context, hostIDs []string, before time
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+certCols+` FROM ci_cert c JOIN ci ON ci.id = c.ci_id
 		WHERE c.not_after < $2 AND ci.status = 'active'
-		  AND (c.ci_id::text = ANY($1) OR ci.type <> 'host')
+		  AND (c.ci_id = ANY($1::uuid[]) OR ci.type <> 'host')
 		ORDER BY c.not_after, ci.name, c.location`, pq.Array(nonNil(hostIDs)), before)
 	if err != nil {
 		return nil, err

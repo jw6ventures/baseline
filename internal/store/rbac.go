@@ -56,6 +56,7 @@ func (s *Store) CreateHostGroup(ctx context.Context, actor Actor, name, descript
 // DeleteHostGroup removes a group and, by cascade, the role bindings scoped
 // to it. The audit row lists those bindings.
 func (s *Store) DeleteHostGroup(ctx context.Context, actor Actor, id string) error {
+	defer s.bindings.invalidate()
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		var name string
 		if err := tx.QueryRowContext(ctx, `SELECT name FROM host_group WHERE id = $1`, id).Scan(&name); err != nil {
@@ -69,7 +70,7 @@ func (s *Store) DeleteHostGroup(ctx context.Context, actor Actor, id string) err
 		if len(users) > 0 {
 			return fmt.Errorf("%w: patch groups %s patch it", ErrInUse, strings.Join(users, ", "))
 		}
-		dropped, err := bindingsTx(ctx, tx, `WHERE b.scope_group_id = $1`, id)
+		dropped, err := queryBindings(ctx, tx, `WHERE b.scope_group_id = $1`, id)
 		if err != nil {
 			return err
 		}
@@ -100,30 +101,31 @@ func (b RoleBinding) RBAC() rbac.Binding {
 	return rbac.Binding{IdPGroup: b.IdPGroup, Role: b.Role, ScopeGroupID: b.ScopeGroupID}
 }
 
+// ListRoleBindings lists every binding. One statement sees one snapshot, so
+// it needs no transaction.
 func (s *Store) ListRoleBindings(ctx context.Context) ([]RoleBinding, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	return bindingsTx(ctx, tx, "")
+	return queryBindings(ctx, s.db, "")
 }
 
-// RBACBindings returns the bindings in the form rbac.Resolve takes.
+// RBACBindings returns the bindings in the form rbac.Resolve takes. Every
+// request resolves its grants from them, so they are cached; every write to
+// role_binding invalidates them. Callers must not modify the result.
 func (s *Store) RBACBindings(ctx context.Context) ([]rbac.Binding, error) {
-	bs, err := s.ListRoleBindings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]rbac.Binding, len(bs))
-	for i, b := range bs {
-		out[i] = b.RBAC()
-	}
-	return out, nil
+	return s.bindings.load(func() ([]rbac.Binding, error) {
+		bs, err := s.ListRoleBindings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]rbac.Binding, len(bs))
+		for i, b := range bs {
+			out[i] = b.RBAC()
+		}
+		return out, nil
+	})
 }
 
-func bindingsTx(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]RoleBinding, error) {
-	rows, err := tx.QueryContext(ctx, `
+func queryBindings(ctx context.Context, q querier, where string, args ...any) ([]RoleBinding, error) {
+	rows, err := q.QueryContext(ctx, `
 		SELECT b.id, b.idp_group, b.role, COALESCE(b.scope_group_id::text, ''), COALESCE(g.name, ''), b.created_at
 		FROM role_binding b LEFT JOIN host_group g ON g.id = b.scope_group_id `+where+`
 		ORDER BY lower(b.idp_group), b.role, g.name NULLS FIRST`, args...)
@@ -144,6 +146,7 @@ func bindingsTx(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]R
 
 // CreateRoleBinding adds a binding. Admin bindings are forced global.
 func (s *Store) CreateRoleBinding(ctx context.Context, actor Actor, b RoleBinding) (RoleBinding, error) {
+	defer s.bindings.invalidate()
 	if b.Role == rbac.Admin {
 		b.ScopeGroupID = ""
 	}
@@ -169,8 +172,9 @@ func (s *Store) CreateRoleBinding(ctx context.Context, actor Actor, b RoleBindin
 }
 
 func (s *Store) DeleteRoleBinding(ctx context.Context, actor Actor, id string) error {
+	defer s.bindings.invalidate()
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		found, err := bindingsTx(ctx, tx, `WHERE b.id = $1`, id)
+		found, err := queryBindings(ctx, tx, `WHERE b.id = $1`, id)
 		if err != nil {
 			return err
 		}

@@ -62,6 +62,34 @@ func states(js []store.Job) string {
 
 func code(n int) *int { return &n }
 
+// Ids from URLs and agents may be malformed: they name nothing rather than
+// failing the query, though uuid columns are compared as uuids.
+func TestMalformedIDs(t *testing.T) {
+	s := newTestStore(t)
+	h := host(t, s, 1)
+	if js, err := s.ListJobs(ctx, store.JobFilter{ChangeID: "nope", HostID: h.HostID}); err != nil || len(js) != 0 {
+		t.Fatalf("ListJobs = %v, %v", js, err)
+	}
+	if cs, err := s.ListChanges(ctx, store.ChangeFilter{HostID: "nope"}); err != nil || len(cs) != 0 {
+		t.Fatalf("ListChanges = %v, %v", cs, err)
+	}
+	if ws, err := s.ListWorkItems(ctx, store.WorkItemFilter{Assignee: "nope"}); err != nil || len(ws) != 0 {
+		t.Fatalf("ListWorkItems = %v, %v", ws, err)
+	}
+	if _, err := s.ListWorkItems(ctx, store.WorkItemFilter{Assignee: "none"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.JobStarted(ctx, h.HostID, "nope"); ok || err != nil {
+		t.Fatalf("JobStarted = %v, %v", ok, err)
+	}
+	if _, err := s.AppendJobOutput(ctx, h.HostID, "nope", 1, "stdout", "x"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("AppendJobOutput: %v", err)
+	}
+	if _, err := s.GetJob(ctx, "nope"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetJob: %v", err)
+	}
+}
+
 func TestChangeLifecycle(t *testing.T) {
 	s := newTestStore(t)
 	h1 := host(t, s, 1)

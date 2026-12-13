@@ -150,7 +150,7 @@ func scanSavedList(row interface{ Scan(...any) error }) (SavedList, error) {
 // shared first, each by name.
 func (s *Store) SavedLists(ctx context.Context, table, userID string) ([]SavedList, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+savedListCols+` FROM saved_list
-		WHERE table_key = $1 AND (owner IS NULL OR owner::text = $2)
+		WHERE table_key = $1 AND (owner IS NULL OR owner = NULLIF($2, '')::uuid)
 		ORDER BY owner IS NOT NULL, lower(name)`, table, userID)
 	if err != nil {
 		return nil, err

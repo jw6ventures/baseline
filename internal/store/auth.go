@@ -39,7 +39,13 @@ func (s *Store) UpsertUser(ctx context.Context, sub, email, name string) (User, 
 		ON CONFLICT (oidc_sub) DO UPDATE
 		SET email = EXCLUDED.email, name = EXCLUDED.name, last_login = EXCLUDED.last_login
 		RETURNING id, last_login`, sub, email, name).Scan(&u.ID, &u.LastLogin)
-	return u, err
+	if err != nil {
+		return u, err
+	}
+	// Cached sessions and tokens carry the profile.
+	s.sessions.dropFunc(func(ss Session) bool { return ss.User.ID == u.ID })
+	s.apiTokens.dropFunc(func(t APIToken) bool { return t.UserID == u.ID })
+	return u, nil
 }
 
 // NewSession describes a session to create after a successful login.
@@ -88,31 +94,58 @@ func (s *Store) CreateSession(ctx context.Context, ns NewSession) (string, error
 // slides that forward (written at most once a minute), never past the
 // absolute expiry. An idle of zero or less looks the session up without
 // sliding it, for requests the user didn't make (live status polling).
+//
+// Lookups are cached for tokenCacheTTL; expiry is checked against the cached
+// row, and the cached last_seen is kept current so sliding still happens.
 func (s *Store) LookupSession(ctx context.Context, token string, idle time.Duration) (Session, error) {
-	var ss Session
-	ss.idHash = hashToken(token)
-	err := s.db.QueryRowContext(ctx, `
-		SELECT u.id, u.oidc_sub, u.email, u.name, COALESCE(u.last_login, 'epoch'),
-		       s.idp_groups, s.created_at, s.last_seen, s.expires_at, s.absolute_expires
-		FROM session s JOIN app_user u ON u.id = s.user_id
-		WHERE s.id_hash = $1 AND s.expires_at > now() AND s.absolute_expires > now()`, ss.idHash).
-		Scan(&ss.User.ID, &ss.User.OIDCSub, &ss.User.Email, &ss.User.Name, &ss.User.LastLogin,
-			pq.Array(&ss.IdPGroups), &ss.CreatedAt, &ss.LastSeen, &ss.ExpiresAt, &ss.AbsoluteExp)
-	if err != nil {
-		return ss, mapErr(err)
+	hash := hashToken(token)
+	key := string(hash)
+	now := time.Now()
+	ss, hit, gen := s.sessions.get(key, now)
+	if !hit || !now.Before(ss.ExpiresAt) || !now.Before(ss.AbsoluteExp) {
+		ss = Session{idHash: hash}
+		err := s.db.QueryRowContext(ctx, `
+			SELECT u.id, u.oidc_sub, u.email, u.name, COALESCE(u.last_login, 'epoch'),
+			       s.idp_groups, s.created_at, s.last_seen, s.expires_at, s.absolute_expires
+			FROM session s JOIN app_user u ON u.id = s.user_id
+			WHERE s.id_hash = $1 AND s.expires_at > now() AND s.absolute_expires > now()`, hash).
+			Scan(&ss.User.ID, &ss.User.OIDCSub, &ss.User.Email, &ss.User.Name, &ss.User.LastLogin,
+				pq.Array(&ss.IdPGroups), &ss.CreatedAt, &ss.LastSeen, &ss.ExpiresAt, &ss.AbsoluteExp)
+		if err != nil {
+			return Session{}, mapErr(err)
+		}
+		hit = false
 	}
-	if idle > 0 && time.Since(ss.LastSeen) > time.Minute {
-		now := time.Now()
+	wrote := false
+	if idle > 0 && now.Sub(ss.LastSeen) > time.Minute {
 		exp := now.Add(idle)
 		if exp.After(ss.AbsoluteExp) {
 			exp = ss.AbsoluteExp
 		}
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE session SET last_seen = $2, expires_at = $3 WHERE id_hash = $1`,
-			ss.idHash, now, exp); err != nil {
-			return ss, err
+		res, err := s.db.ExecContext(ctx,
+			`UPDATE session SET last_seen = $2, expires_at = $3
+			WHERE id_hash = $1 AND expires_at > now() AND absolute_expires > now()`, hash, now, exp)
+		if err != nil {
+			return Session{}, err
+		}
+		// A cached session may have ended behind the store's back.
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			s.sessions.drop(key)
+			if err != nil {
+				return Session{}, err
+			}
+			return Session{}, ErrNotFound
 		}
 		ss.LastSeen, ss.ExpiresAt = now, exp
+		wrote = true
+	}
+	switch {
+	case !hit:
+		s.sessions.put(key, ss, gen, now)
+	case wrote:
+		// Re-read next time rather than re-cache: caching a hit afresh
+		// would stretch the TTL past the last read of the session.
+		s.sessions.drop(key)
 	}
 	return ss, nil
 }
@@ -120,7 +153,9 @@ func (s *Store) LookupSession(ctx context.Context, token string, idle time.Durat
 // DeleteSession ends the session for token. Deleting an unknown token is not
 // an error.
 func (s *Store) DeleteSession(ctx context.Context, token string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM session WHERE id_hash = $1`, hashToken(token))
+	hash := hashToken(token)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM session WHERE id_hash = $1`, hash)
+	s.sessions.drop(string(hash))
 	return err
 }
 

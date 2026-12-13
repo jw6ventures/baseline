@@ -177,7 +177,7 @@ func (s *Store) UpdatesByPackage(ctx context.Context, hostIDs []string, query st
 		SELECT u.manager, u.name, array_agg(DISTINCT u.candidate_ver ORDER BY u.candidate_ver), bool_or(u.security), bool_or(u.image),
 		       array_agg(h.ci_id::text ORDER BY lower(h.hostname)), array_agg(h.hostname ORDER BY lower(h.hostname)), min(u.first_seen)
 		FROM host_update u JOIN host h ON h.ci_id = u.host
-		WHERE u.host::text = ANY($1) AND ($2 = '' OR strpos(lower(u.name), lower($2)) > 0) AND (NOT $3 OR u.security)
+		WHERE u.host = ANY($1::uuid[]) AND ($2 = '' OR strpos(lower(u.name), lower($2)) > 0) AND (NOT $3 OR u.security)
 		GROUP BY u.manager, u.name
 		ORDER BY bool_or(u.security) DESC, count(*) DESC, u.name`,
 		pq.Array(nonNil(hostIDs)), strings.TrimSpace(query), securityOnly)

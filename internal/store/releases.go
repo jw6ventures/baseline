@@ -111,7 +111,7 @@ func (s *Store) RequestAgentUpdate(ctx context.Context, actor Actor, hostIDs []s
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
 			UPDATE host h SET agent_update_target = $2, agent_update_at = now(), agent_update_error = ''
-			WHERE h.ci_id::text = ANY($1) AND NOT h.revoked AND h.agent_version <> $2
+			WHERE h.ci_id = ANY($1::uuid[]) AND NOT h.revoked AND h.agent_version <> $2
 			  AND NOT $3 = ANY(h.capabilities) -- cluster agents are updated through their image
 			  AND NOT COALESCE((h.local_policy->>'self_update_off')::boolean, false)
 			  AND EXISTS (SELECT 1 FROM agent_release r WHERE r.version = $2 AND r.arch = h.agent_arch)

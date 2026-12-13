@@ -236,6 +236,6 @@ func (s *Store) SaveProbeCert(ctx context.Context, ciID string, c model.Cert, pr
 // ClearProbeCerts removes probe results of CIs that no longer have an
 // endpoint configured.
 func (s *Store) ClearProbeCerts(ctx context.Context, keep []string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM ci_cert WHERE source = 'probe' AND NOT ci_id::text = ANY($1)`, pq.Array(nonNil(keep)))
+	_, err := s.db.ExecContext(ctx, `DELETE FROM ci_cert WHERE source = 'probe' AND NOT ci_id = ANY($1::uuid[])`, pq.Array(nonNil(keep)))
 	return err
 }

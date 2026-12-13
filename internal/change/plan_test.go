@@ -29,8 +29,7 @@ func window(t *testing.T, id, kind, cron string, d time.Duration, groups ...stri
 }
 
 func calendar(ws ...Window) *Calendar {
-	c := &Calendar{Windows: map[string]Window{}, Groups: map[string][]string{"h1": {"prod"}, "h2": {"lab"}},
-		Hosts: map[string]store.Host{"h1": {ID: "h1", Hostname: "web1"}, "h2": {ID: "h2", Hostname: "lab1"}}}
+	c := &Calendar{Windows: map[string]Window{}, Groups: map[string][]string{"h1": {"prod"}, "h2": {"lab"}}}
 	for _, w := range ws {
 		c.Windows[w.ID] = w
 		if w.Kind == store.WindowKindFreeze {

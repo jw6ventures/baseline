@@ -60,6 +60,17 @@ var ErrNoOptions = errors.New("a select field needs options")
 
 var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
+// badID reports whether one of the non-empty ids can't be a uuid. Filters
+// with one match nothing: Postgres would reject it as a uuid parameter.
+func badID(ids ...string) bool {
+	for _, id := range ids {
+		if id != "" && !uuidRe.MatchString(id) {
+			return true
+		}
+	}
+	return false
+}
+
 // FieldDef is a custom field, defined once and used through groups.
 type FieldDef struct {
 	ID          string
@@ -354,7 +365,7 @@ func (s *Store) loadGroups(ctx context.Context, q querier, from, where, order st
 	rows, err = q.QueryContext(ctx, `
 		SELECT `+fieldDefCols+`, gf.group_id, gf.position, gf.required, COALESCE(gf.default_value::text, 'null')
 		FROM field_group_field gf JOIN field_def f ON f.id = gf.field_id
-		WHERE gf.group_id::text = ANY($1::text[]) ORDER BY gf.position, lower(f.label)`, pq.Array(ids))
+		WHERE gf.group_id = ANY($1::uuid[]) ORDER BY gf.position, lower(f.label)`, pq.Array(ids))
 	if err != nil {
 		return nil, err
 	}
@@ -579,7 +590,7 @@ func (s *Store) GetLayout(ctx context.Context, projectID, typeID, screen string)
 	var sections string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, view_uses_create, sections::text, updated_at FROM form_layout
-		WHERE project_id IS NOT DISTINCT FROM NULLIF($1, '')::uuid AND ticket_type_id::text = $2 AND screen = $3
+		WHERE project_id IS NOT DISTINCT FROM NULLIF($1, '')::uuid AND ticket_type_id = $2 AND screen = $3
 		  AND transition_id IS NULL`, projectID, typeID, screen).Scan(&l.ID, &l.ViewUsesCreate, &sections, &l.UpdatedAt)
 	if err != nil {
 		return l, mapErr(err)
@@ -627,7 +638,7 @@ func (s *Store) DeleteLayout(ctx context.Context, actor Actor, projectID, typeID
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		var id string
 		if err := tx.QueryRowContext(ctx, `
-			DELETE FROM form_layout WHERE project_id IS NOT DISTINCT FROM NULLIF($1, '')::uuid AND ticket_type_id::text = $2
+			DELETE FROM form_layout WHERE project_id IS NOT DISTINCT FROM NULLIF($1, '')::uuid AND ticket_type_id = $2
 			AND screen = $3 AND transition_id IS NULL RETURNING id`, projectID, typeID, screen).Scan(&id); err != nil {
 			return mapErr(err)
 		}
@@ -878,11 +889,13 @@ func customChanges(ctx context.Context, tx *sql.Tx, a, b map[string]any) ([]inve
 		switch {
 		case id == "":
 			return f.Text(v), nil
+		case badID(id):
+			return id, nil // names no row
 		case f.Type == FieldUser:
-			err = tx.QueryRowContext(ctx, `SELECT `+userName("u")+` FROM app_user u WHERE u.id::text = $1`, id).Scan(&out)
+			err = tx.QueryRowContext(ctx, `SELECT `+userName("u")+` FROM app_user u WHERE u.id = $1`, id).Scan(&out)
 		case f.Type == FieldItem:
 			err = tx.QueryRowContext(ctx, `
-				SELECT p.key || '-' || w.number FROM work_item w JOIN project p ON p.id = w.project_id WHERE w.id::text = $1`, id).Scan(&out)
+				SELECT p.key || '-' || w.number FROM work_item w JOIN project p ON p.id = w.project_id WHERE w.id = $1`, id).Scan(&out)
 		default:
 			return f.Text(v), nil
 		}

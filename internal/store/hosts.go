@@ -294,10 +294,12 @@ func (s *Store) IngestSection(ctx context.Context, hostID, agentID, section, has
 	// isn't asked for again on every reconnect.
 	payload = model.StripNUL(payload)
 	err = s.tx(ctx, func(tx *sql.Tx) error {
+		// The hash is read alone so an unchanged section (the common case)
+		// doesn't detoast the stored data.
 		var prevHash, prevData string
 		err := tx.QueryRowContext(ctx, `
-			SELECT content_hash, data::text FROM host_inventory WHERE host = $1 AND section = $2 FOR UPDATE`,
-			hostID, section).Scan(&prevHash, &prevData)
+			SELECT content_hash FROM host_inventory WHERE host = $1 AND section = $2 FOR UPDATE`,
+			hostID, section).Scan(&prevHash)
 		first := errors.Is(err, sql.ErrNoRows)
 		if err != nil && !first {
 			return err
@@ -306,6 +308,13 @@ func (s *Store) IngestSection(ctx context.Context, hostID, agentID, section, has
 			_, err := tx.ExecContext(ctx,
 				`UPDATE host_inventory SET received_at = now() WHERE host = $1 AND section = $2`, hostID, section)
 			return err
+		}
+		if !first {
+			if err := tx.QueryRowContext(ctx, `
+				SELECT data::text FROM host_inventory WHERE host = $1 AND section = $2`,
+				hostID, section).Scan(&prevData); err != nil {
+				return err
+			}
 		}
 		changed = true
 		// A part of the section that couldn't be read this time keeps its

@@ -130,6 +130,10 @@ func TestEnrichmentRuleCRUD(t *testing.T) {
 	if _, err := s.GetEnrichmentRule(ctx, id); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("deleted rule still there: %v", err)
 	}
+	// The rule list read earlier is cached; the delete invalidated it.
+	if rules, err := s.ListEnrichmentRules(ctx); err != nil || len(rules) != 1 || rules[0].Name != "aaa" {
+		t.Fatalf("list after delete = %+v %v", rules, err)
+	}
 	if err := s.DeleteEnrichmentRule(ctx, admin, id); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("delete twice: %v", err)
 	}

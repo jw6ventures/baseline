@@ -77,7 +77,7 @@ func (s *Store) ListUniFiControllers(ctx context.Context) ([]UniFiController, er
 
 func (s *Store) GetUniFiController(ctx context.Context, id string) (UniFiController, error) {
 	c, err := scanUniFiController(s.db.QueryRowContext(ctx, `SELECT `+unifiControllerCols+`
-		FROM unifi_controller u LEFT JOIN host h ON h.ci_id = u.run_on WHERE u.id::text = $1`, id))
+		FROM unifi_controller u LEFT JOIN host h ON h.ci_id = u.run_on WHERE u.id = $1`, id))
 	return c, mapErr(err)
 }
 
@@ -101,10 +101,13 @@ func (s *Store) SaveUniFiController(ctx context.Context, actor Actor, c UniFiCon
 				return err
 			}
 		} else {
+			if !uuidRe.MatchString(id) {
+				return ErrNotFound
+			}
 			res, err := tx.ExecContext(ctx, `
 				UPDATE unifi_controller SET name = $2, config = $3, api_key_enc = COALESCE(NULLIF($4, ''), api_key_enc),
 				    run_on = $5, enabled = $6, last_poll = NULL
-				WHERE id::text = $1`, id, c.Name, string(cfg), c.APIKeyEnc, runOn, c.Enabled)
+				WHERE id = $1`, id, c.Name, string(cfg), c.APIKeyEnc, runOn, c.Enabled)
 			if err != nil {
 				return err
 			}
@@ -128,13 +131,16 @@ func (s *Store) SaveUniFiController(ctx context.Context, actor Actor, c UniFiCon
 // DeleteUniFiController removes a console. The CIs its polls kept stay,
 // and turn missing an hour later.
 func (s *Store) DeleteUniFiController(ctx context.Context, actor Actor, id string) error {
+	if !uuidRe.MatchString(id) {
+		return ErrNotFound
+	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE ci SET last_seen = now() FROM unifi_object o WHERE o.ci_id = ci.id AND o.controller::text = $1`, id); err != nil {
+			UPDATE ci SET last_seen = now() FROM unifi_object o WHERE o.ci_id = ci.id AND o.controller = $1`, id); err != nil {
 			return err
 		}
 		var name string
-		if err := tx.QueryRowContext(ctx, `DELETE FROM unifi_controller WHERE id::text = $1 RETURNING name`, id).Scan(&name); err != nil {
+		if err := tx.QueryRowContext(ctx, `DELETE FROM unifi_controller WHERE id = $1 RETURNING name`, id).Scan(&name); err != nil {
 			return mapErr(err)
 		}
 		return appendAudit(ctx, tx, actor, AuditEvent{
@@ -146,7 +152,7 @@ func (s *Store) DeleteUniFiController(ctx context.Context, actor Actor, id strin
 // UniFiPollFailed records a poll that read nothing; what earlier polls
 // found stays as it was.
 func (s *Store) UniFiPollFailed(ctx context.Context, id string, at time.Time, msg string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE unifi_controller SET last_poll = $2, last_error = $3 WHERE id::text = $1`, id, at, msg)
+	_, err := s.db.ExecContext(ctx, `UPDATE unifi_controller SET last_poll = $2, last_error = $3 WHERE id = $1`, id, at, msg)
 	return err
 }
 
@@ -166,7 +172,7 @@ var unifiOffline = []string{"OFFLINE", "CONNECTION_INTERRUPTED", "ISOLATED", "DI
 func (s *Store) IngestUniFi(ctx context.Context, id string, at time.Time, snap model.UniFi) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		var name string
-		if err := tx.QueryRowContext(ctx, `SELECT name FROM unifi_controller WHERE id::text = $1 FOR UPDATE`, id).Scan(&name); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT name FROM unifi_controller WHERE id = $1 FOR UPDATE`, id).Scan(&name); err != nil {
 			return mapErr(err)
 		}
 		in := &unifiIngest{tx: tx, ctx: ctx, ctrl: id, ctrlName: name, byMAC: map[string]string{}}
@@ -194,22 +200,22 @@ func (s *Store) IngestUniFi(ctx context.Context, id string, at time.Time, snap m
 		// found this time are dropped; gone objects start towards missing.
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM ci_relationship r USING unifi_object o
-			WHERE r.to_ci = o.ci_id AND o.controller::text = $1 AND o.kind IN ('site', 'device')
-			  AND r.source = 'discovered' AND r.kind IN ('member_of', 'connected_to') AND NOT r.id::text = ANY($2)`,
+			WHERE r.to_ci = o.ci_id AND o.controller = $1 AND o.kind IN ('site', 'device')
+			  AND r.source = 'discovered' AND r.kind IN ('member_of', 'connected_to') AND NOT r.id = ANY($2::uuid[])`,
 			id, pq.Array(nonNil(in.rels))); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
 			WITH gone AS (
 			    UPDATE unifi_object SET present = false
-			    WHERE controller::text = $1 AND present AND NOT ci_id::text = ANY($2) RETURNING ci_id)
+			    WHERE controller = $1 AND present AND NOT ci_id = ANY($2::uuid[]) RETURNING ci_id)
 			UPDATE ci SET last_seen = now() FROM gone WHERE ci.id = gone.ci_id`, id, pq.Array(nonNil(in.present))); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `
 			UPDATE unifi_controller SET network_version = $2, protect_version = $3, last_poll = $4, last_ok = $4,
 			    last_error = '', notes = $5
-			WHERE id::text = $1`, id, snap.NetworkVersion, snap.ProtectVersion, at, strings.Join(notes, "\n"))
+			WHERE id = $1`, id, snap.NetworkVersion, snap.ProtectVersion, at, strings.Join(notes, "\n"))
 		return err
 	})
 }
@@ -428,7 +434,7 @@ func (in *unifiIngest) fold(sites []model.UniFiSite, known map[string]string) er
 	}
 	rows, err := in.tx.QueryContext(in.ctx, `
 		SELECT o.ci_id, o.key, c.name FROM unifi_object o JOIN ci c ON c.id = o.ci_id
-		WHERE o.controller::text = $1 AND o.kind = 'client' AND o.key = ANY($2)`, in.ctrl, pq.Array(keys))
+		WHERE o.controller = $1 AND o.kind = 'client' AND o.key = ANY($2)`, in.ctrl, pq.Array(keys))
 	if err != nil {
 		return err
 	}

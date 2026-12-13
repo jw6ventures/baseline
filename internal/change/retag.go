@@ -151,28 +151,20 @@ func (m *Manager) Advice(ctx context.Context, ix *updategroup.Index, g *updategr
 // Compose patch group. Each group and tag is proposed once: a rejected or
 // cancelled proposal isn't made again. It returns how many it made.
 func (m *Manager) ProposeRetags(ctx context.Context, now time.Time) (int, error) {
+	// Without such a stack there is nothing to propose, and the update
+	// groups, which read every host, stack and container, go unread.
+	scheduled, err := m.St.ScheduledStacks(ctx)
+	if err != nil || len(scheduled) == 0 {
+		return 0, err
+	}
 	ix, hosts, err := m.GroupIndex(ctx)
 	if err != nil || len(ix.Groups) == 0 {
 		return 0, err
 	}
-	inGroups := map[string]bool{}
-	pgs, err := m.St.ListPatchGroups(ctx)
-	if err != nil {
-		return 0, err
-	}
-	for _, pg := range pgs {
-		if pg.Enabled {
-			for _, id := range pg.Stacks {
-				inGroups[id] = true
-			}
-		}
-	}
 	n := 0
 	for _, g := range ix.Groups {
 		leaders := g.Leaders()
-		if !slices.ContainsFunc(leaders, func(l updategroup.Member) bool {
-			return l.Stack.AutoUpdate || inGroups[l.Stack.CIID]
-		}) {
+		if !slices.ContainsFunc(leaders, func(l updategroup.Member) bool { return scheduled[l.Stack.CIID] }) {
 			continue
 		}
 		tag, err := m.Advice(ctx, ix, g)

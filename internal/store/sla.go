@@ -87,7 +87,7 @@ func (s *Store) ListSLAPolicies(ctx context.Context) ([]SLAPolicy, error) {
 }
 
 func (s *Store) GetSLAPolicy(ctx context.Context, id string) (SLAPolicy, error) {
-	p, err := scanSLAPolicy(s.db.QueryRowContext(ctx, `SELECT `+slaPolicyCols+slaPolicyFrom+` WHERE p.id::text = $1`, id))
+	p, err := scanSLAPolicy(s.db.QueryRowContext(ctx, `SELECT `+slaPolicyCols+slaPolicyFrom+` WHERE p.id = $1`, id))
 	return p, mapErr(err)
 }
 

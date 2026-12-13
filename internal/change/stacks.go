@@ -79,22 +79,24 @@ func (m *Manager) AutoUpdate(ctx context.Context, now time.Time) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// What rules a stack out by itself needs no hosts or update groups, so
+	// they are read only for stacks that may update.
+	stacks = slices.DeleteFunc(stacks, func(st store.Stack) bool {
+		ok, _ := st.Updatable()
+		return !ok || st.Pinned || st.Drift == 0 || st.ModelState != store.ModelApproved
+	})
 	if len(stacks) == 0 {
 		return 0, nil
-	}
-	cal, err := m.LoadCalendar(ctx)
-	if err != nil {
-		return 0, err
 	}
 	ix, hosts, err := m.GroupIndex(ctx)
 	if err != nil {
 		return 0, err
 	}
+	var cal *Calendar
 	n := 0
 	for _, st := range stacks {
-		h, known := cal.Hosts[st.HostID]
-		if ok, _ := st.Updatable(); !ok || !known || st.Pinned || st.Drift == 0 || st.ModelState != store.ModelApproved ||
-			!h.Connected || h.Revoked {
+		h, known := hosts[st.HostID]
+		if !known || !h.Connected || h.Revoked {
 			continue
 		}
 		if ok, _ := h.Policy.Allows(action.ComposeUpdate); !ok {
@@ -129,6 +131,11 @@ func (m *Manager) AutoUpdate(ctx context.Context, now time.Time) (int, error) {
 				m.logf(jw6_utils.Debug, "Stack %s on %s waits: %s", st.Project, st.Hostname, updategroup.Describe(held))
 			}
 			continue
+		}
+		if cal == nil {
+			if cal, err = m.LoadCalendar(ctx); err != nil {
+				return n, err
+			}
 		}
 		window := st.WindowID
 		if window == "" {
