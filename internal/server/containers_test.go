@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -81,6 +82,36 @@ func TestContainersPages(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(body, "Check now") || !strings.Contains(body, "Track") {
 		t.Fatalf("container page %d:\n%s", resp.StatusCode, body)
 	}
+	// Its CPU and memory, without the host's other containers.
+	if err := h.st.MaintainMetrics(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for i := range 5 {
+		h.st.IngestMetrics(ctx, plex.HostID, now.Add(-time.Duration(5-i)*time.Minute), []store.MetricSample{
+			{Kind: "container", Name: "cpu_pct", Instance: "media-plex-1", Value: 37},
+			{Kind: "container", Name: "mem_used", Instance: "media-plex-1", Value: 512 << 20},
+			{Kind: "container", Name: "mem_limit", Instance: "media-plex-1", Value: 2 << 30},
+			{Kind: "container", Name: "cpu_pct", Instance: "other-1", Value: 90},
+		})
+	}
+	_, body = h.do(ops, "GET", cpath+"?range=1h", nil)
+	if !strings.Contains(body, `<svg class="chart-svg"`) || !strings.Contains(body, "/static/metrics.js") ||
+		!strings.Contains(body, cpath+"/metrics/memory.json?range=1h") || !strings.Contains(body, "512.0 MiB") ||
+		!strings.Contains(body, "2.0 GiB") || !strings.Contains(body, "37%") || strings.Contains(body, "90%") {
+		t.Fatalf("container metrics:\n%s", body)
+	}
+	resp, body = h.do(ops, "GET", cpath+"/metrics/cpu.json?range=1h", nil)
+	var d struct {
+		Labels []string
+		Values [][]*float64
+	}
+	if resp.StatusCode != 200 || json.Unmarshal([]byte(body), &d) != nil || strings.Join(d.Labels, ",") != "CPU" || *d.Values[0][4] != 37 {
+		t.Fatalf("container metrics json: %d %s", resp.StatusCode, body)
+	}
+	if resp, _ := h.do(ops, "GET", cpath+"/metrics/load.json", nil); resp.StatusCode != 404 {
+		t.Fatalf("host panel on a container: %d", resp.StatusCode)
+	}
 	resp, _ = h.do(ops, "POST", cpath+"/rule", url.Values{"track": {"minor"}, "include": {`^\d+\.\d+\.\d+$`}})
 	if resp.StatusCode != http.StatusSeeOther || ck.n != 1 {
 		t.Fatalf("rule: %d, triggered %d", resp.StatusCode, ck.n)
@@ -142,7 +173,7 @@ func TestContainersPages(t *testing.T) {
 		NotAfter: time.Now().Add(5 * 24 * time.Hour).UTC().Format(time.RFC3339)}}})
 	for tab, want := range map[string]string{
 		"overview": "Reboot required", "containers": "media-plex-1", "services": "backup.service",
-		"ports": "32400", "certificates": "CN=plex", "metrics": "No metrics",
+		"ports": "32400", "certificates": "CN=plex", "metrics": "Container memory",
 	} {
 		path := "/hosts/" + plex.HostID + "?tab=" + tab
 		if _, ok := hostLists[tab]; ok {

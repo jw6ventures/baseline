@@ -1,3 +1,5 @@
+{{define "head"}}{{template "metrics-head" .}}{{end}}
+
 {{define "content"}}
 {{$v := .Body}}{{$c := $v.C}}
 <div class="titlebar">
@@ -85,6 +87,9 @@
 </section>
 </div>
 
+<h2>Metrics</h2>
+{{template "metrics" dict "Base" .Base "M" $v.Metrics}}
+
 {{template "served-hostnames" dict "Base" .Base "Hostnames" $v.Hostnames}}
 
 <h2>Mounts</h2>
@@ -102,5 +107,5 @@
 </table></div>
 </details>
 {{end}}
-<p class="muted small">Changes to this container (image, ports, mounts…) are in the host's <a href="{{.Base}}/hosts/{{$c.HostID}}?tab=history">history</a>. CPU and memory are on its <a href="{{.Base}}/hosts/{{$c.HostID}}?tab=metrics">Metrics</a> tab.</p>
+<p class="muted small">Changes to this container (image, ports, mounts…) are in the host's <a href="{{.Base}}/hosts/{{$c.HostID}}?tab=history">history</a>.</p>
 {{end}}

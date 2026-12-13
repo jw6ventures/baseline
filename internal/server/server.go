@@ -143,6 +143,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /containers/{id}", s.page(anyRole, s.containerPage))
 	mux.Handle("POST /containers/{id}/check", s.page(anyRole, s.containerCheck))
 	mux.Handle("GET /containers/{id}/logs", s.page(anyRole, s.containerLogs))
+	mux.Handle("GET /containers/{id}/metrics/{panel}", s.page(anyRole, s.containerMetricsJSON))
 	mux.Handle("GET /containers/{id}/logs/events", s.page(anyRole, s.containerLogEvents))
 	mux.Handle("POST /containers/{id}/rule", s.page(anyRole, s.containerRule))
 	mux.Handle("GET /stacks", s.page(anyRole, s.stacks))

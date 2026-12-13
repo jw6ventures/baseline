@@ -406,7 +406,10 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request, tab string) {
 			v.Certs, err = s.store.CICerts(ctx, h.ID)
 		}
 	case "metrics":
-		v.Metrics, err = s.metricsView(r, h.ID)
+		v.Metrics, err = s.metricsView(r, h.ID, "", metricPanels)
+		v.Metrics.RangeURL = "/hosts/" + h.ID + "?tab=metrics&range="
+		v.Metrics.SrcURL = "/hosts/" + h.ID + "/metrics/"
+		v.Metrics.Empty = "No metrics recorded in this range. Agents send them every minute."
 	case "jobs":
 		for _, n := range action.Names {
 			_, why := actionAllowed(h, n)

@@ -197,6 +197,37 @@ func (s *Server) apiHostMetricPanels(w http.ResponseWriter, r *http.Request) {
 		s.respond(w, r, nil, err)
 		return
 	}
+	writeMetricPanels(w, metricPanels)
+}
+
+func (s *Server) apiHostMetrics(w http.ResponseWriter, r *http.Request) {
+	h, err := s.apiLoadHost(r, r.PathValue("id"), rbac.Viewer)
+	if err != nil {
+		s.respond(w, r, nil, err)
+		return
+	}
+	s.apiMetrics(w, r, h.ID, "", metricPanels, "GET /hosts/{id}/metrics")
+}
+
+func (s *Server) apiContainerMetricPanels(w http.ResponseWriter, r *http.Request) {
+	if _, err := s.apiContainerRow(r, r.PathValue("id")); err != nil {
+		s.respond(w, r, nil, err)
+		return
+	}
+	writeMetricPanels(w, containerPanels)
+}
+
+func (s *Server) apiContainerMetrics(w http.ResponseWriter, r *http.Request) {
+	c, err := s.apiContainerRow(r, r.PathValue("id"))
+	if err != nil {
+		s.respond(w, r, nil, err)
+		return
+	}
+	s.apiMetrics(w, r, c.HostID, containerMetricInstance(c.Engine, c.Name), containerPanels, "GET /containers/{id}/metrics")
+}
+
+// writeMetricPanels lists panels and the time ranges they can be read for.
+func writeMetricPanels(w http.ResponseWriter, panels []metricPanel) {
 	type panel struct {
 		ID    string   `json:"id"`
 		Title string   `json:"title"`
@@ -213,7 +244,7 @@ func (s *Server) apiHostMetricPanels(w http.ResponseWriter, r *http.Request) {
 		Panels []panel `json:"panels"`
 		Ranges []rng   `json:"ranges"`
 	}
-	for _, p := range metricPanels {
+	for _, p := range panels {
 		out.Panels = append(out.Panels, panel{p.ID, p.Title, p.Kind, p.Names, p.Unit})
 	}
 	for _, g := range metricRanges {
@@ -222,18 +253,15 @@ func (s *Server) apiHostMetricPanels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) apiHostMetrics(w http.ResponseWriter, r *http.Request) {
-	h, err := s.apiLoadHost(r, r.PathValue("id"), rbac.Viewer)
-	if err != nil {
-		s.respond(w, r, nil, err)
-		return
-	}
-	p, ok := findPanel(r.PathValue("panel"))
+// apiMetrics serves one of panels for a host, or for one instance on it;
+// listing names the endpoint that lists the panels.
+func (s *Server) apiMetrics(w http.ResponseWriter, r *http.Request, hostID, instance string, panels []metricPanel, listing string) {
+	p, ok := findPanel(panels, r.PathValue("panel"))
 	if !ok {
-		apiError(w, http.StatusNotFound, "no such panel; GET /hosts/{id}/metrics lists them")
+		apiError(w, http.StatusNotFound, "no such panel; "+listing+" lists them")
 		return
 	}
-	c, err := s.panelData(r, h.ID, p, findRange(r.URL.Query().Get("range")))
+	c, err := s.panelData(r, hostID, instance, p, findRange(r.URL.Query().Get("range")))
 	if err != nil {
 		s.apiServerError(w, r, err)
 		return
@@ -368,15 +396,22 @@ func (s *Server) apiContainers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, containersToJSON(views))
 }
 
-func (s *Server) apiLoadContainer(r *http.Request, id string) (containerView, error) {
+// apiContainerRow fetches a container on a host the caller may view.
+func (s *Server) apiContainerRow(r *http.Request, id string) (store.ContainerRow, error) {
 	c, err := s.store.GetContainer(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
-		return containerView{}, errAPINotFound
+		return c, errAPINotFound
 	}
 	if err != nil {
-		return containerView{}, err
+		return c, err
 	}
-	if _, err := s.apiLoadHost(r, c.HostID, rbac.Viewer); err != nil {
+	_, err = s.apiLoadHost(r, c.HostID, rbac.Viewer)
+	return c, err
+}
+
+func (s *Server) apiLoadContainer(r *http.Request, id string) (containerView, error) {
+	c, err := s.apiContainerRow(r, id)
+	if err != nil {
 		return containerView{}, err
 	}
 	var stacks []store.Stack

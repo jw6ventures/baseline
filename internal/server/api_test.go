@@ -465,3 +465,56 @@ func TestAPIChangesOnStacksAndContainers(t *testing.T) {
 		t.Fatalf("stack: %d %+v", resp.StatusCode, st)
 	}
 }
+
+func TestAPIContainerMetrics(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	media, _ := h.st.CreateHostGroup(ctx, store.System, "media", "")
+	a := h.addHost("a", media.ID)
+	b := h.addHost("b")
+	h.ingest(a, model.SectionContainers, appStacks(digestOld, time.Now(), "dwi-app"))
+	h.ingest(b, model.SectionContainers, appStacks(digestOld, time.Now(), "pwi-app"))
+	if err := h.st.MaintainMetrics(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for i := range 4 {
+		h.st.IngestMetrics(ctx, a.HostID, now.Add(-time.Duration(4-i)*time.Minute), []store.MetricSample{
+			{Kind: "container", Name: "mem_used", Instance: "dwi-app-app-1", Value: 100},
+			{Kind: "container", Name: "mem_limit", Instance: "dwi-app-app-1", Value: 400},
+			{Kind: "container", Name: "mem_used", Instance: "other-1", Value: 999},
+		})
+	}
+	h.st.CreateRoleBinding(ctx, store.System, store.RoleBinding{IdPGroup: "media-ops", Role: rbac.Operator, ScopeGroupID: media.ID})
+	ot := h.mintToken(h.signIn("carl", "media-ops"), "read", "viewer")
+	at := h.mintToken(h.signIn("ann", "lab-admins"), "read", "viewer")
+	var all []containerJSON
+	h.api(at, "GET", "/containers", nil, &all)
+	ids := map[string]string{}
+	for _, c := range all {
+		ids[c.Name] = c.CIID
+	}
+	path := "/containers/" + ids["dwi-app-app-1"] + "/metrics"
+
+	var panels struct {
+		Panels []struct{ ID string }
+		Ranges []struct{ Key string }
+	}
+	if resp := h.api(ot, "GET", path, nil, &panels); resp.StatusCode != 200 || len(panels.Panels) != 2 ||
+		panels.Panels[0].ID != "cpu" || panels.Panels[1].ID != "memory" || len(panels.Ranges) != len(metricRanges) {
+		t.Fatalf("panels: %d %+v", resp.StatusCode, panels)
+	}
+	var d chartJSONOut
+	if resp := h.api(ot, "GET", path+"/memory?range=1h", nil, &d); resp.StatusCode != 200 || d.Unit != "bytes" ||
+		strings.Join(d.Labels, ",") != "used,limit" || len(d.Times) != 4 || *d.Values[0][3] != 100 || *d.Values[1][3] != 400 {
+		t.Fatalf("memory: %d %+v", resp.StatusCode, d)
+	}
+	var e map[string]string
+	if resp := h.api(ot, "GET", path+"/load", nil, &e); resp.StatusCode != 404 || !strings.Contains(e["error"], "/containers/{id}/metrics") {
+		t.Fatalf("host panel: %d %v", resp.StatusCode, e)
+	}
+	// A container on a host out of scope doesn't exist.
+	if resp := h.api(ot, "GET", "/containers/"+ids["pwi-app-app-1"]+"/metrics/cpu", nil, &e); resp.StatusCode != 404 {
+		t.Fatalf("out of scope: %d", resp.StatusCode)
+	}
+}

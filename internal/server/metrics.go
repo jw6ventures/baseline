@@ -14,7 +14,7 @@ import (
 	"github.com/jw6ventures/baseline/internal/store"
 )
 
-// metricPanel is one chart on a host's Metrics tab.
+// metricPanel is one chart on a host's Metrics tab or a container's page.
 type metricPanel struct {
 	ID    string
 	Title string
@@ -39,10 +39,18 @@ var metricPanels = []metricPanel{
 	{"container-memory", "Container memory", "container", []string{"mem_used"}, "bytes", 0},
 }
 
+// containerPanels are the charts on a container's page: the host's container
+// series, narrowed to that container's instance.
+var containerPanels = []metricPanel{
+	{"cpu", "CPU", "container", []string{"cpu_pct"}, "%", 0},
+	{"memory", "Memory", "container", []string{"mem_used", "mem_limit"}, "bytes", 0},
+}
+
 var metricLabels = map[string]string{
 	"iowait": "I/O wait", "load1": "1 min", "load5": "5 min", "load15": "15 min", "cached": "cache", "swap_used": "swap",
 	"read_bps": "read", "write_bps": "write", "read_iops": "read", "write_iops": "write", "util": "busy",
 	"rx_bps": "in", "tx_bps": "out", "used_pct": "used", "temperature_c": "temperature",
+	"cpu_pct": "CPU", "mem_used": "used", "mem_limit": "limit",
 }
 
 // metricRange is a time window offered on the Metrics tab. Up to two days
@@ -73,8 +81,8 @@ func findRange(key string) metricRange {
 	return metricRanges[1]
 }
 
-func findPanel(id string) (metricPanel, bool) {
-	for _, p := range metricPanels {
+func findPanel(panels []metricPanel, id string) (metricPanel, bool) {
+	for _, p := range panels {
 		if p.ID == id {
 			return p, true
 		}
@@ -96,18 +104,22 @@ func (p metricPanel) label(l store.MetricLine) string {
 	return l.Instance + " " + name
 }
 
-// panelData queries one panel's lines for a range ending now.
-func (s *Server) panelData(r *http.Request, hostID string, p metricPanel, rg metricRange) (chartSpec, error) {
+// panelData queries one panel's lines for a range ending now. A non-empty
+// instance keeps only its lines, labelled by metric name alone.
+func (s *Server) panelData(r *http.Request, hostID, instance string, p metricPanel, rg metricRange) (chartSpec, error) {
 	to := time.Now()
 	from := to.Add(-rg.Span)
 	d, err := s.store.QueryMetrics(r.Context(), store.MetricQuery{
-		HostID: hostID, Kind: p.Kind, Names: p.Names, From: from, To: to, Step: rg.Step, Rollup: rg.Rollup,
+		HostID: hostID, Kind: p.Kind, Names: p.Names, Instance: instance, From: from, To: to, Step: rg.Step, Rollup: rg.Rollup,
 	})
 	if err != nil {
 		return chartSpec{}, err
 	}
 	c := chartSpec{Title: p.Title, Unit: p.Unit, Max: p.Max, Times: d.Times, From: from, To: to, Loc: s.cfg.Location}
 	for _, l := range d.Lines {
+		if instance != "" {
+			l.Instance = ""
+		}
 		c.Lines = append(c.Lines, chartLine{Label: p.label(l), Values: l.Values})
 	}
 	return c, nil
@@ -121,17 +133,26 @@ type metricsChart struct {
 	Latest []string // each line's most recent value, formatted
 }
 
+// metricsView is a set of charts, as the "metrics" template shows them.
+// RangeURL and SrcURL are paths under the base URL: RangeURL plus a range key
+// is the page for that range, SrcURL plus "<panel>.json?range=<key>" a
+// panel's data. Empty is shown when no panel has data.
 type metricsView struct {
-	Range  metricRange
-	Ranges []metricRange
-	Charts []metricsChart
-	TZ     string
+	Range    metricRange
+	Ranges   []metricRange
+	Charts   []metricsChart
+	TZ       string
+	RangeURL string
+	SrcURL   string
+	Empty    string
 }
 
-func (s *Server) metricsView(r *http.Request, hostID string) (metricsView, error) {
+// metricsView renders panels for a host, or for one instance (a container)
+// on it when instance isn't empty.
+func (s *Server) metricsView(r *http.Request, hostID, instance string, panels []metricPanel) (metricsView, error) {
 	v := metricsView{Range: findRange(r.URL.Query().Get("range")), Ranges: metricRanges, TZ: s.cfg.Location.String()}
-	for _, p := range metricPanels {
-		c, err := s.panelData(r, hostID, p, v.Range)
+	for _, p := range panels {
+		c, err := s.panelData(r, hostID, instance, p, v.Range)
 		if err != nil {
 			return v, err
 		}
@@ -162,12 +183,34 @@ func (s *Server) hostMetricsJSON(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p, ok := findPanel(strings.TrimSuffix(r.PathValue("panel"), ".json"))
+	s.metricsJSON(w, r, h.ID, "", metricPanels)
+}
+
+// containerMetricsJSON is hostMetricsJSON for a container's page.
+func (s *Server) containerMetricsJSON(w http.ResponseWriter, r *http.Request) {
+	c, _, ok := s.loadContainer(w, r, rbac.Viewer)
+	if !ok {
+		return
+	}
+	s.metricsJSON(w, r, c.HostID, containerMetricInstance(c.Engine, c.Name), containerPanels)
+}
+
+// containerMetricInstance is the instance the agent records a container's
+// metrics under: its name, prefixed by the engine unless that's Docker.
+func containerMetricInstance(engine, name string) string {
+	if engine == "docker" {
+		return name
+	}
+	return engine + "/" + name
+}
+
+func (s *Server) metricsJSON(w http.ResponseWriter, r *http.Request, hostID, instance string, panels []metricPanel) {
+	p, ok := findPanel(panels, strings.TrimSuffix(r.PathValue("panel"), ".json"))
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	c, err := s.panelData(r, h.ID, p, findRange(r.URL.Query().Get("range")))
+	c, err := s.panelData(r, hostID, instance, p, findRange(r.URL.Query().Get("range")))
 	if err != nil {
 		s.log.Log("Server", "metrics", jw6_utils.Error, err.Error())
 		http.Error(w, "server error", http.StatusInternalServerError)

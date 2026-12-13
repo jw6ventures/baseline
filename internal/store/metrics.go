@@ -213,11 +213,13 @@ func (s *Store) RollupMetrics(ctx context.Context, now time.Time) error {
 
 // MetricQuery selects one kind of metric on one host, averaged into buckets
 // of Step. Rollup reads the 5-minute table (for ranges beyond raw retention
-// or too long to chart sample by sample).
+// or too long to chart sample by sample). Instance, when set, keeps only
+// that instance's lines (one container, one disk).
 type MetricQuery struct {
 	HostID   string
 	Kind     string
 	Names    []string
+	Instance string
 	From, To time.Time
 	Step     time.Duration
 	Rollup   bool
@@ -242,16 +244,16 @@ func (s *Store) QueryMetrics(ctx context.Context, q MetricQuery) (MetricData, er
 	query := `
 		SELECT s.name, s.instance, date_bin($6::interval, r.ts, ` + binOrigin + `) AS b, avg(r.value)
 		FROM metric_series s JOIN metric_raw r ON r.series_id = s.id
-		WHERE s.host = $1 AND s.kind = $2 AND s.name = ANY($3) AND r.ts >= $4 AND r.ts < $5
+		WHERE s.host = $1 AND s.kind = $2 AND s.name = ANY($3) AND ($7 = '' OR s.instance = $7) AND r.ts >= $4 AND r.ts < $5
 		GROUP BY 1, 2, 3`
 	if q.Rollup {
 		query = `
 		SELECT s.name, s.instance, date_bin($6::interval, r.ts, ` + binOrigin + `) AS b, sum(r.avg * r.count) / sum(r.count)
 		FROM metric_series s JOIN metric_5m r ON r.series_id = s.id
-		WHERE s.host = $1 AND s.kind = $2 AND s.name = ANY($3) AND r.ts >= $4 AND r.ts < $5
+		WHERE s.host = $1 AND s.kind = $2 AND s.name = ANY($3) AND ($7 = '' OR s.instance = $7) AND r.ts >= $4 AND r.ts < $5
 		GROUP BY 1, 2, 3`
 	}
-	rows, err := s.db.QueryContext(ctx, query, q.HostID, q.Kind, pq.Array(q.Names), q.From, q.To, step)
+	rows, err := s.db.QueryContext(ctx, query, q.HostID, q.Kind, pq.Array(q.Names), q.From, q.To, step, q.Instance)
 	if err != nil {
 		return d, mapErr(err)
 	}

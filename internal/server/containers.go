@@ -277,6 +277,8 @@ type containerPageView struct {
 	// MaskedRouters are routers whose rule an older agent masked as a
 	// secret, so their hostnames are unknown.
 	MaskedRouters []string
+	// Metrics are its CPU and memory charts.
+	Metrics metricsView
 }
 
 func (s *Server) containerPage(w http.ResponseWriter, r *http.Request) {
@@ -314,6 +316,13 @@ func (s *Server) containerPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	slices.Sort(v.MaskedRouters)
+	if v.Metrics, err = s.metricsView(r, c.HostID, containerMetricInstance(c.Engine, c.Name), containerPanels); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	v.Metrics.RangeURL = "/containers/" + c.CIID + "?range="
+	v.Metrics.SrcURL = "/containers/" + c.CIID + "/metrics/"
+	v.Metrics.Empty = "No metrics recorded in this range. Agents sample running containers every 90 seconds."
 	s.pages.render(w, http.StatusOK, "container", s.data(r, c.Name, v))
 }
 

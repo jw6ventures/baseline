@@ -1,9 +1,5 @@
 {{define "head"}}<script src="{{.Base}}/static/live.js" defer></script>
-{{if .Body.List}}{{template "list-head" .}}{{end}}{{if eq .Body.Tab "metrics"}}
-<link rel="stylesheet" href="{{.Base}}/static/vendor/uPlot.min.css">
-<script src="{{.Base}}/static/vendor/uPlot.iife.min.js" defer></script>
-<script src="{{.Base}}/static/metrics.js" defer></script>
-{{end}}{{end}}
+{{if .Body.List}}{{template "list-head" .}}{{end}}{{if eq .Body.Tab "metrics"}}{{template "metrics-head" .}}{{end}}{{end}}
 
 {{define "content"}}
 {{$h := .Body.Host}}
@@ -57,7 +53,7 @@
 {{else if eq .Body.Tab "services"}}{{template "services" .}}
 {{else if eq .Body.Tab "ports"}}{{template "ports" .}}
 {{else if eq .Body.Tab "certificates"}}{{template "certificates" .}}
-{{else if eq .Body.Tab "metrics"}}{{template "metrics" .}}
+{{else if eq .Body.Tab "metrics"}}{{template "metrics" dict "Base" .Base "M" .Body.Metrics}}
 {{else if eq .Body.Tab "jobs"}}{{template "jobs" .}}
 {{else if eq .Body.Tab "settings"}}{{template "settings" .}}
 {{else}}{{template "history" .}}{{end}}
@@ -297,25 +293,6 @@
 {{else if not .Body.UpdatesAt.IsZero}}
 <p class="notice ok">Up to date.</p>
 {{end}}
-{{end}}
-
-{{define "metrics"}}
-{{$h := .Body.Host}}
-{{$m := .Body.Metrics}}
-<nav class="ranges" aria-label="Time range">
-{{range $m.Ranges}}<a href="{{$.Base}}/hosts/{{$h.ID}}?tab=metrics&amp;range={{.Key}}"{{if eq .Key $m.Range.Key}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}
-</nav>
-{{range $m.Charts}}
-{{$c := .}}
-<figure class="chart panel" data-src="{{$.Base}}/hosts/{{$h.ID}}/metrics/{{.Panel.ID}}.json?range={{$m.Range.Key}}">
-  <figcaption>{{.Panel.Title}}</figcaption>
-  <div class="chart-plot">{{.SVG}}</div>
-  <ul class="legend">{{range $i, $l := .Labels}}<li><span class="swatch s{{mod $i 8}}"></span>{{$l}} <span class="muted">{{index $c.Latest $i}}</span></li>{{end}}</ul>
-</figure>
-{{else}}
-<p class="muted">No metrics recorded in this range. Agents send them every minute.</p>
-{{end}}
-{{if $m.Charts}}<p class="muted small">Drag across a chart to zoom in; double-click to zoom out. Times are in {{$m.TZ}}.</p>{{end}}
 {{end}}
 
 {{define "history"}}
