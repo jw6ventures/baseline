@@ -24,6 +24,17 @@
     <dt>Updated</dt><dd>{{time $c.UpdatedAt}}</dd>
   </dl>
 </section>
+{{with $v.Derived}}
+<section class="panel">
+  <h2>Derived by enrichment</h2>
+  <dl class="facts">
+    {{with .Owner}}<dt>Owner</dt><dd>{{.Value}} <span class="muted small">by {{.Rule}}{{if .Overridden}} (overridden by manual value){{end}}</span></dd>{{end}}
+    {{with .Tags}}<dt>Tags</dt><dd>{{range $i, $t := .}}{{if $i}} {{end}}<span class="tag derived">{{$t.Value}}</span> <span class="muted small">by {{$t.Rule}}</span>{{end}}</dd>{{end}}
+    {{range .Attrs}}<dt>{{.Label}}</dt><dd>{{.Value}} <span class="muted small">by {{.Rule}}{{if .Overridden}} (overridden by manual value){{end}}</span></dd>{{end}}
+  </dl>
+  <p class="muted small">Enrichment rules keep these apart from the manual values above, which editing changes; a manual owner or attribute wins over a derived one.</p>
+</section>
+{{end}}
 
 <h2>Relationships</h2>
 {{with $v.Graph}}<figure class="panel graph">{{.}}</figure>{{end}}

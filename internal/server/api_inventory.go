@@ -679,12 +679,19 @@ func (s *Server) apiCI(w http.ResponseWriter, r *http.Request) {
 		ciJSON
 		Relationships []relationshipJSON `json:"relationships"`
 		WorkItems     []linkedItemJSON   `json:"work_items"`
+		Derived       ciDerivedJSON      `json:"derived"`
 	}
 	out.ciJSON, out.Relationships = ciToJSON(c), relationshipsToJSON(rels)
 	if out.WorkItems, err = s.ciWorkItems(r, c.ID); err != nil {
 		s.apiServerError(w, r, err)
 		return
 	}
+	d, err := s.store.CIDerived(r.Context(), c.ID)
+	if err != nil {
+		s.apiServerError(w, r, err)
+		return
+	}
+	out.Derived = ciDerivedJSON{Tags: d.Tags, Attrs: d.Attrs, Owner: d.Owner, EnrichedBy: d.Rules}
 	writeJSON(w, http.StatusOK, out)
 }
 

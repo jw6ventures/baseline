@@ -183,6 +183,8 @@ tr.dim td { opacity: 0.55; }
   background: var(--code-bg); color: var(--text);
 }
 .tag.warn { background: var(--bad-bg); color: var(--bad); }
+/* A value an enrichment rule derived, as opposed to a manual one. */
+.tag.derived { background: transparent; box-shadow: inset 0 0 0 1px var(--border); color: var(--muted); }
 .dot { display: inline-block; width: 0.55rem; height: 0.55rem; border-radius: 50%; margin-right: 0.35rem; vertical-align: 0.05rem; }
 .dot.on { background: var(--ok); }
 .dot.off { background: var(--muted); }

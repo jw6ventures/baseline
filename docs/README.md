@@ -14,4 +14,4 @@ Baseline is a homelab-scale IT configuration management database (CMDB), change-
 | [api.md](api.md) | The JSON API at `/api/v1`: tokens, conventions, every endpoint, creating changes |
 | [roadmap.md](roadmap.md) | Milestones, out-of-scope list, resolved questions |
 
-Status: milestones M0 to M7 and the work-tracking features are implemented. See [roadmap.md](roadmap.md) for each milestone and what comes next.
+Status: milestones M0 to M7, the work-tracking features and CMDB enrichment rules (data-model.md §18) are implemented. See [roadmap.md](roadmap.md) for each milestone and what comes next.

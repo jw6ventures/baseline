@@ -72,6 +72,9 @@ type Server struct {
 	// migrate nudges the migration runner; nil when it isn't running
 	// (tests), and a started migration runs within the request.
 	migrate chan struct{}
+	// enricher applies the enrichment rules to every CI; nil when the
+	// runner isn't built in (tests).
+	enricher Enricher
 }
 
 func New(cfg config.Config, st *store.Store, auth Authenticator, hub Hub, caFingerprint []byte, log *jw6_utils.Utils, version string) (*Server, error) {
@@ -307,6 +310,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /settings/unifi/{id}", s.page(adminOnly, s.unifiSave))
 	mux.Handle("POST /settings/unifi/{id}/delete", s.page(adminOnly, s.unifiDelete))
 	mux.Handle("POST /settings/unifi/{id}/poll", s.page(adminOnly, s.unifiPoll))
+	mux.Handle("GET /settings/enrichment", s.page(adminOnly, s.enrichmentSettings))
+	mux.Handle("POST /settings/enrichment", s.page(adminOnly, s.enrichmentSave))
+	mux.Handle("POST /settings/enrichment/{id}", s.page(adminOnly, s.enrichmentSave))
+	mux.Handle("POST /settings/enrichment/{id}/delete", s.page(adminOnly, s.enrichmentDelete))
+	mux.Handle("POST /settings/enrichment/apply", s.page(adminOnly, s.enrichmentApply))
 
 	var h http.Handler = mux
 	if p := s.cfg.PublicURL.Path; p != "" {

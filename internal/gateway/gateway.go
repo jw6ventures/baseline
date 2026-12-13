@@ -29,6 +29,7 @@ import (
 
 	agentv1 "github.com/jw6ventures/baseline/api/agent/v1"
 	"github.com/jw6ventures/baseline/internal/action"
+	"github.com/jw6ventures/baseline/internal/enrichment"
 	"github.com/jw6ventures/baseline/internal/model"
 	"github.com/jw6ventures/baseline/internal/pki"
 	"github.com/jw6ventures/baseline/internal/release"
@@ -103,6 +104,15 @@ type Gateway struct {
 	// Vulns, when set, learns when a host's OS, packages or updates changed,
 	// so they are matched against vulnerability data again.
 	Vulns interface{ HostChanged(hostID string) }
+	// Enrich, when set, is nudged when a host's containers or VMs change, so
+	// enrichment rules are re-evaluated for the CIs on that host. Nudge calls
+	// for one host are coalesced: a burst of section changes runs RunHost once.
+	Enrich *enrichment.Runner
+
+	enrichMu   sync.Mutex
+	enrichPend map[string]struct{} // host ids awaiting enrichment
+	enrichSig  chan struct{}       // signals the worker that enrichPend changed
+
 	// Jobs, when set, receives job events and learns when agents connect,
 	// to send them their unfinished jobs (internal/jobs).
 	Jobs JobSink
@@ -138,7 +148,8 @@ var errIdentityInUse = status.Error(codes.FailedPrecondition,
 	"another machine is connected with this agent's identity (a cloned VM?); re-enroll this one with --force")
 
 func New(st *store.Store, ca *pki.Authority, log *jw6_utils.Utils) *Gateway {
-	return &Gateway{st: st, ca: ca, log: log, sessions: map[string]*session{}, polls: map[string]*pendingPoll{}, logs: map[string]*logStream{}}
+	return &Gateway{st: st, ca: ca, log: log, sessions: map[string]*session{}, polls: map[string]*pendingPoll{},
+		logs: map[string]*logStream{}, enrichPend: map[string]struct{}{}, enrichSig: make(chan struct{}, 1)}
 }
 
 // TLSConfig accepts agents with or without a client cert: Enroll has none
@@ -605,10 +616,13 @@ func (g *Gateway) ingest(ctx context.Context, sess *session, inv *agentv1.Invent
 			if g.Checker != nil {
 				g.Checker.Trigger()
 			}
+			g.enrichHost(sess.hostID)
 		case model.SectionOS, model.SectionPackages, model.SectionUpdates:
 			if g.Vulns != nil {
 				g.Vulns.HostChanged(sess.hostID)
 			}
+		case model.SectionVMs:
+			g.enrichHost(sess.hostID)
 		}
 	}
 	return nil
@@ -874,4 +888,52 @@ func errOrEOF(err error) any {
 
 func (g *Gateway) logf(level jw6_utils.LogLevel, format string, args ...any) {
 	g.log.Log("Gateway", "agent", level, fmt.Sprintf(format, args...))
+}
+
+// enrichHost queues one host for enrichment, coalescing a burst of section
+// changes into a single RunHost per host. The worker (RunEnrich) runs
+// separately, owned by the server context, not by any agent stream. It is a
+// no-op when no runner is set.
+func (g *Gateway) enrichHost(hostID string) {
+	if g.Enrich == nil {
+		return
+	}
+	g.enrichMu.Lock()
+	g.enrichPend[hostID] = struct{}{}
+	g.enrichMu.Unlock()
+	select {
+	case g.enrichSig <- struct{}{}:
+	default: // already signalled; the worker will re-read the set
+	}
+}
+
+// RunEnrich runs the enrichment worker drain loop until ctx ends: it drains
+// the pending set, running RunHost once per host. A host nudged again while
+// it is pending is enriched again after the current pass, never twice in the
+// same pass. Call it once, with the server context.
+func (g *Gateway) RunEnrich(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-g.enrichSig:
+			for {
+				g.enrichMu.Lock()
+				var hostID string
+				for id := range g.enrichPend {
+					hostID = id
+					delete(g.enrichPend, id)
+					break
+				}
+				g.enrichMu.Unlock()
+				if hostID == "" {
+					break
+				}
+				if err := g.Enrich.RunHost(ctx, store.System, hostID); err != nil {
+					g.log.Log("Gateway", "enrich", jw6_utils.Warn,
+						fmt.Sprintf("enrich host %s: %v", hostID, err))
+				}
+			}
+		}
+	}
 }

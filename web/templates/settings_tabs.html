@@ -14,6 +14,7 @@
   <a href="{{.Base}}/settings/inventory"{{if eq .Path "/settings/inventory"}} aria-current="page"{{end}}>Inventory</a>
   <a href="{{.Base}}/settings/registries"{{if eq .Path "/settings/registries"}} aria-current="page"{{end}}>Registries</a>
   <a href="{{.Base}}/settings/unifi"{{if hasPrefix .Path "/settings/unifi"}} aria-current="page"{{end}}>UniFi</a>
+  <a href="{{.Base}}/settings/enrichment"{{if hasPrefix .Path "/settings/enrichment"}} aria-current="page"{{end}}>Enrichment</a>
   <a href="{{.Base}}/settings/notifications"{{if eq .Path "/settings/notifications"}} aria-current="page"{{end}}>Notifications</a>
 </nav>
 {{end}}

@@ -28,6 +28,7 @@ import (
 	"github.com/jw6ventures/baseline/internal/alert"
 	"github.com/jw6ventures/baseline/internal/checks"
 	"github.com/jw6ventures/baseline/internal/config"
+	"github.com/jw6ventures/baseline/internal/enrichment"
 	"github.com/jw6ventures/baseline/internal/env"
 	"github.com/jw6ventures/baseline/internal/gateway"
 	"github.com/jw6ventures/baseline/internal/jobs"
@@ -135,6 +136,22 @@ func serve(ctx context.Context, cfg config.Config, log *jw6_utils.Utils) error {
 	}
 	go maintainMetrics(ctx, st, log)
 
+	// Enrichment rules are re-evaluated on a schedule, and whenever a host's
+	// containers or VMs change (the gateway nudges the runner for that host).
+	enrich := &enrichment.Runner{Store: st, Log: func(level, format string, args ...any) {
+		lvl := jw6_utils.Info
+		switch level {
+		case "debug":
+			lvl = jw6_utils.Debug
+		case "warn":
+			lvl = jw6_utils.Warn
+		case "error":
+			lvl = jw6_utils.Error
+		}
+		log.Log("Main", "enrich", lvl, fmt.Sprintf(format, args...))
+	}}
+	go maintainEnrichment(ctx, enrich, log)
+
 	srv, err := server.New(cfg, st, auth, gw, ca.CAFingerprint(), log, Version)
 	if err != nil {
 		return err
@@ -150,7 +167,10 @@ func serve(ctx context.Context, cfg config.Config, log *jw6_utils.Utils) error {
 	}}
 	srv.SetChecker(checker)
 	gw.Checker = checker
+	gw.Enrich = enrich
+	srv.SetEnricher(enrich)
 	go checker.Run(ctx)
+	go gw.RunEnrich(ctx)
 
 	// OSV data: synced daily, and matched whenever a host's packages change.
 	osvURL := cfg.OSVURL
@@ -254,6 +274,23 @@ func maintainMetrics(ctx context.Context, st *store.Store, log *jw6_utils.Utils)
 		}
 		if err != nil && ctx.Err() == nil {
 			log.Log("Main", "metrics", jw6_utils.Error, err.Error())
+		}
+	}
+}
+
+// maintainEnrichment re-evaluates every enrichment rule against every CI
+// every ten minutes, until ctx ends.
+func maintainEnrichment(ctx context.Context, enrich *enrichment.Runner, log *jw6_utils.Utils) {
+	t := time.NewTicker(10 * time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := enrich.RunAll(ctx, store.System); err != nil && ctx.Err() == nil {
+				log.Log("Main", "enrich", jw6_utils.Error, err.Error())
+			}
 		}
 	}
 }

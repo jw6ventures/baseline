@@ -172,6 +172,7 @@ func ciTable(types []store.CIType) *list.Table {
 					{Value: "libvirt", Label: "libvirt"}, {Value: "k8s", Label: "Kubernetes"}, {Value: "unifi", Label: "UniFi"},
 					{Value: "manual", Label: "manual"}}},
 			{Key: "owner", Label: "Owner", Type: list.Text, Expr: `ci.owner`, Search: true},
+			{Key: "enriched", Label: "Enriched", Type: list.Bool, Expr: `ci.enriched_by <> '[]'::jsonb`},
 			{Key: "description", Label: "Description", Type: list.Text, Expr: `ci.description`, Search: true,
 				NoGroup: true, NoSort: true, Class: "small"},
 			{Key: "tags", Label: "Tags", Type: list.Tags, Expr: `ci.tags`, Search: true},

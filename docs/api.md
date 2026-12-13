@@ -123,7 +123,7 @@ All paths are under `/api/v1`.
 |---|---|
 | `GET /ci-types` | CI types and their fields. |
 | `GET /cis` | CIs: `type`, `status` (default: everything but retired and missing), `q`, `limit` (500). |
-| `GET /cis/{id}` | A CI with its visible relationships and the work items linked to it (`work_items`, each with its `rel`: the CI's role). |
+| `GET /cis/{id}` | A CI with its visible relationships and the work items linked to it (`work_items`, each with its `rel`: the CI's role). `owner`, `tags` and `attrs` are the manual values; `derived` holds what enrichment rules derived, kept apart: `{"tags": [...], "attrs": {...}, "owner": "", "enriched_by": [{"rule_id", "rule_name", "effect", "value"}]}` — `effect` is `tags`, `attrs` or `owner` and `value` what that rule contributed to it; empty values when nothing is derived. |
 | `GET /cis/{id}/relationships` | Its relationships. |
 | `POST /cis/{id}/relationships` | Adds a manual relationship: `{"kind": "depends_on", "other": "<CI ID>", "direction": "out"}` reads "this CI depends on other"; `"in"` turns it round. `kind` is one of `runs_on`, `hosted_by`, `member_of`, `depends_on`, `connected_to`, `contains`, `uses`. Global operator; both CIs must be visible. `201` with the CI's relationships; `409` if it exists. |
 | `DELETE /cis/{id}/relationships/{rel}` | Removes a manual relationship by its ID. Discovered ones follow discovery and are `404`. Global operator. |

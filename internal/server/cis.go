@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -99,11 +100,82 @@ type ciPageView struct {
 	CanDelete bool
 	Notice    string
 	Error     string
+	// Derived is what enrichment rules derived on this CI, kept apart from
+	// the manual values; nil when nothing is derived.
+	Derived *ciDerivedView
 }
 
 type relView struct {
 	store.Relationship
 	Link string
+}
+
+// ciDerivedView is a CI's derived metadata, each value credited to the rule
+// that derived it.
+type ciDerivedView struct {
+	Owner *derivedValue
+	Tags  []derivedValue
+	Attrs []derivedValue // by key
+}
+
+// derivedValue is one derived owner, tag or attribute. Overridden marks a
+// derived owner or attribute that a different manual value wins over.
+type derivedValue struct {
+	Key, Label, Value string // Key and Label for attributes only
+	Rule              string
+	Overridden        bool
+}
+
+// newCIDerivedView credits each derived value as the evaluator records it:
+// a tag to the first rule that added it, an attribute key to the last rule
+// that set it, the owner to the last rule that set it.
+func newCIDerivedView(c store.CI, t store.CIType, d store.CIDerivedValues) *ciDerivedView {
+	if d.Empty() {
+		return nil
+	}
+	v := &ciDerivedView{}
+	tagRule, attrRule := map[string]string{}, map[string]string{}
+	var ownerRule string
+	for _, e := range d.Rules {
+		switch e.Effect {
+		case "tags":
+			var tags []string
+			json.Unmarshal(e.Value, &tags)
+			for _, tag := range tags {
+				if _, ok := tagRule[tag]; !ok {
+					tagRule[tag] = e.RuleName
+				}
+			}
+		case "attrs":
+			var attrs map[string]any
+			json.Unmarshal(e.Value, &attrs)
+			for k := range attrs {
+				attrRule[k] = e.RuleName
+			}
+		case "owner":
+			ownerRule = e.RuleName
+		}
+	}
+	if d.Owner != "" {
+		v.Owner = &derivedValue{Value: d.Owner, Rule: ownerRule, Overridden: c.Owner != "" && c.Owner != d.Owner}
+	}
+	for _, tag := range d.Tags {
+		v.Tags = append(v.Tags, derivedValue{Value: tag, Rule: tagRule[tag]})
+	}
+	derived := store.CI{Attrs: d.Attrs}
+	for _, k := range slices.Sorted(maps.Keys(d.Attrs)) {
+		dv := derivedValue{Key: k, Label: k, Value: derived.Attr(k), Rule: attrRule[k]}
+		if m := c.Attr(k); m != "" && m != dv.Value {
+			dv.Overridden = true
+		}
+		for _, f := range t.Fields {
+			if f.Key == k {
+				dv.Label = f.Label
+			}
+		}
+		v.Attrs = append(v.Attrs, dv)
+	}
+	return v
 }
 
 func (s *Server) ciPage(w http.ResponseWriter, r *http.Request) {
@@ -130,6 +202,12 @@ func (s *Server) ciPage(w http.ResponseWriter, r *http.Request) {
 			v.Type = t
 		}
 	}
+	d, err := s.store.CIDerived(ctx, c.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	v.Derived = newCIDerivedView(c, v.Type, d)
 	rels, err := s.store.CIRelationships(ctx, c.ID)
 	if err != nil {
 		s.serverError(w, r, err)

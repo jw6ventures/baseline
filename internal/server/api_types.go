@@ -404,6 +404,15 @@ func cisToJSON(cs []store.CI) []ciJSON {
 	return out
 }
 
+// ciDerivedJSON is what enrichment rules derived on a CI, apart from its
+// manual owner, tags and attrs; empty values when nothing is derived.
+type ciDerivedJSON struct {
+	Tags       []string             `json:"tags"`
+	Attrs      map[string]any       `json:"attrs"`
+	Owner      string               `json:"owner"`
+	EnrichedBy []store.CIDeriveRule `json:"enriched_by"`
+}
+
 type ciTypeJSON struct {
 	Key    string          `json:"key"`
 	Label  string          `json:"label"`

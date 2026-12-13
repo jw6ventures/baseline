@@ -1,0 +1,45 @@
+{{define "content"}}
+{{$v := .Body}}
+<h1>Settings</h1>
+{{template "settings-tabs" .}}
+{{with $v.Error}}<p class="notice bad">{{.}}</p>{{end}}
+{{with $v.Notice}}<p class="notice ok">{{.}}</p>{{end}}
+
+<section class="panel">
+  <h2>Enrichment rules</h2>
+  <p class="muted">Rules derive metadata on CIs from what discovery already knows: a tag from a container's image, an owner from a naming pattern, an attribute from another attribute. Each rule matches CIs by type, tags, attributes, name and source, then adds or removes tags, sets or clears attributes and owners. Rules run in order — position first, then name — and the last effect on an attribute wins; tags accumulate. Nothing is written to the manual fields: the derived values live in their own columns, the CI page's "Derived by enrichment" panel shows them with the rule behind each, and the CIs list has an Enriched field.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>#</th><th>Rule</th><th>Matches</th><th>Derives</th><th></th></tr></thead>
+    <tbody>{{range $v.Rules}}<tr>
+      <td>{{.Position}}</td>
+      <td><strong>{{.Name}}</strong>{{if not .Enabled}} <span class="muted">disabled</span>{{end}}
+        {{with .Description}}<br><span class="muted small">{{.}}</span>{{end}}</td>
+      <td class="mono small">{{.Condition}}</td>
+      <td class="small">{{if .Summary}}{{.Summary}}{{else}}<span class="muted">none</span>{{end}}<br><span class="mono small muted">{{.Effects}}</span></td>
+      <td class="actions">
+        <a class="button small secondary" href="{{$.Base}}/settings/enrichment?edit={{.ID}}">Edit</a>
+        <form class="inline" method="post" action="{{$.Base}}/settings/enrichment/{{.ID}}/delete"><button class="small danger">Remove</button></form>
+      </td>
+    </tr>{{else}}<tr><td colspan="5" class="muted">No rules yet. Add one below.</td></tr>{{end}}</tbody>
+  </table></div>
+  <form class="inline-form" method="post" action="{{.Base}}/settings/enrichment/apply">
+    <button>Apply all rules now</button>
+    <span class="muted small">Runs every enabled rule over every CI, now.</span>
+  </form>
+</section>
+
+{{$e := $v.Edit}}
+<form class="panel stack-form" method="post" action="{{.Base}}/settings/enrichment{{with $e.ID}}/{{.}}{{end}}" autocomplete="off">
+  <h2>{{if $e.ID}}Edit {{$e.Name}}{{else}}Add a rule{{end}}</h2>
+  <label>Name<input name="name" value="{{$e.Name}}" placeholder="Tag database containers" required></label>
+  <label>Description<textarea name="description" rows="2" placeholder="What this rule is for">{{$e.Description}}</textarea></label>
+  <label class="check-line"><input type="checkbox" name="enabled" value="1"{{if or (not $e.ID) $e.Enabled}} checked{{end}}> Enabled</label>
+  <label>Position<input name="position" type="number" min="0" value="{{$e.Position}}" required>
+    <span class="muted small">Lower runs first; rules at the same position run in name order.</span></label>
+  <label>Condition (JSON)<textarea name="condition" class="mono" rows="6" placeholder='{"ci_types": ["container"], "attrs": [{"key": "image", "op": "regex", "value": "postgres:[0-9.]+"}]}'>{{$e.Condition}}</textarea>
+    <span class="muted small">Which CIs the rule matches: <code>ci_types</code> (empty = any type), <code>tags_any</code> / <code>tags_all</code>, <code>attrs</code> with operators <code>is</code>, <code>is_not</code>, <code>contains</code>, <code>regex</code>, <code>name_regex</code> and <code>source</code>. <code>{}</code> matches every CI. Container CIs also expose their discovered <code>image</code>, <code>engine</code>, <code>state</code>, <code>health</code>, <code>compose_project</code>, <code>compose_service</code> and <code>label.&lt;key&gt;</code> as attributes, unless the CI's own attributes set the key.</span></label>
+  <label>Effects (JSON)<textarea name="effects" class="mono" rows="6" placeholder='[{"kind": "tag", "op": "add", "value": "database"}]'>{{$e.Effects}}</textarea>
+    <span class="muted small">What the rule derives: <code>{"kind": "tag"|"attr"|"owner", "op": "add"|"remove"|"set"|"clear", "key": "", "value": ""}</code>. Later effects on the same attribute key overwrite earlier ones; tags accumulate; the owner is last-write-wins. <code>[]</code> derives nothing.</span></label>
+  <div><button>{{if $e.ID}}Save{{else}}Add rule{{end}}</button>{{if $e.ID}} <a href="{{.Base}}/settings/enrichment">Cancel</a>{{end}}</div>
+</form>
+{{end}}
